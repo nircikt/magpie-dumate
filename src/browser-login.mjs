@@ -1,0 +1,263 @@
+// src/browser-login.mjs —— 受控 Chromium 登录并抓 Cookie（CDP）
+// 优先系统默认浏览器（须 Chromium 内核）；一次性 profile，不碰日常浏览器数据。
+// 登录窗口在「导入成功」前不会自动关闭；失败时在页面顶部显示原因。
+
+import { spawn, execFileSync } from "node:child_process"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, posix, win32 } from "node:path"
+import { createServer } from "node:net"
+
+const WIN_EXES = [
+  "chrome.exe", "360ChromeX.exe", "360chrome.exe", "360se.exe", "QQBrowser.exe",
+  "Brave.exe", "vivaldi.exe", "opera.exe", "SogouExplorer.exe", "2345Explorer.exe",
+  "liebao.exe", "Maxthon.exe", "UCBrowser.exe", "Quark.exe", "msedge.exe",
+]
+
+export function registryAppPath(exe) {
+  if (process.platform !== "win32") return ""
+  for (const root of ["HKCU", "HKLM"]) {
+    for (const tail of [
+      `SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
+      `SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
+    ]) {
+      try {
+        const out = execFileSync("reg", ["query", `${root}\\${tail}`, "/ve"], { encoding: "utf8", timeout: 5000 })
+        const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
+        const path = line?.split("REG_SZ")[1]?.trim()
+        if (path && existsSync(path)) return path
+      } catch {}
+    }
+  }
+  return ""
+}
+
+const CHROMIUM_EXES = new Set([
+  "chrome.exe", "chromium.exe", "msedge.exe", "360chromex.exe", "360chrome.exe", "360se.exe",
+  "qqbrowser.exe", "brave.exe", "vivaldi.exe", "opera.exe", "sogouexplorer.exe", "2345explorer.exe",
+  "liebao.exe", "maxthon.exe", "ucbrowser.exe", "quark.exe",
+])
+export function isChromiumExe(path) {
+  const base = String(path ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? ""
+  return CHROMIUM_EXES.has(base)
+}
+
+function regValue(key, value = "/ve") {
+  if (process.platform !== "win32") return ""
+  const args = value === "/ve" ? ["query", key, "/ve"] : ["query", key, "/v", value]
+  try {
+    const out = execFileSync("reg", args, { encoding: "utf8", timeout: 5000, windowsHide: true })
+    const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
+    return line?.split("REG_SZ")[1]?.trim() ?? ""
+  } catch {
+    return ""
+  }
+}
+
+export function exeFromCommand(cmd) {
+  const s = String(cmd ?? "")
+  const quoted = s.match(/"([^"]+\.exe)"/i)
+  if (quoted) return quoted[1]
+  const bare = s.match(/([^\s"]+\.exe)/i)
+  return bare ? bare[1] : ""
+}
+
+export function defaultBrowser({ platform = process.platform, lookup = registryAppPath, exists = existsSync, readReg = regValue } = {}) {
+  if (platform !== "win32") return null
+  const progId =
+    readReg("HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice", "ProgId") ||
+    readReg("HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice", "ProgId")
+  if (!progId) return null
+  let exe = ""
+  for (const root of ["HKCR", "HKLM\\SOFTWARE\\Classes", "HKCU\\Software\\Classes"]) {
+    exe = exeFromCommand(readReg(`${root}\\${progId}\\shell\\open\\command`))
+    if (exe && exists(exe)) break
+    exe = ""
+  }
+  if (!exe) {
+    const hint = /edge/i.test(progId) ? "msedge.exe"
+      : /chrome/i.test(progId) ? "chrome.exe"
+      : /quark/i.test(progId) ? "Quark.exe"
+      : /firefox/i.test(progId) ? "firefox.exe"
+      : ""
+    if (hint) {
+      exe = lookup(hint)
+      if (!exe && hint === "msedge.exe") {
+        const pf = process.env["PROGRAMFILES(X86)"] || process.env["ProgramFiles(x86)"] || ""
+        const pf64 = process.env.PROGRAMFILES || ""
+        const local = process.env.LOCALAPPDATA || ""
+        for (const p of [
+          win32.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+          win32.join(pf64, "Microsoft", "Edge", "Application", "msedge.exe"),
+          win32.join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
+        ]) if (exists(p)) { exe = p; break }
+      }
+    }
+  }
+  if (exe && exists(exe)) return { name: `默认浏览器(${progId})`, path: exe }
+  return null
+}
+
+export function browserCandidates({ platform = process.platform, env = process.env, lookup = registryAppPath } = {}) {
+  const h = env.HOME || env.USERPROFILE || ""
+  const local = env.LOCALAPPDATA || ""
+  const roaming = env.APPDATA || ""
+  const pf = env.PROGRAMFILES || ""
+  const pf86 = env["PROGRAMFILES(X86)"] || env["ProgramFiles(x86)"] || ""
+  const add = (list, name, path) => { if (path) list.push({ name, path }) }
+
+  if (platform === "win32") {
+    const list = []
+    for (const exe of WIN_EXES) {
+      const fromRegistry = lookup(exe)
+      if (fromRegistry) add(list, exe.replace(/\.exe$/i, ""), fromRegistry)
+    }
+    add(list, "Chrome", win32.join(pf, "Google", "Chrome", "Application", "chrome.exe"))
+    add(list, "Chrome", win32.join(pf86, "Google", "Chrome", "Application", "chrome.exe"))
+    add(list, "Chrome", win32.join(local, "Google", "Chrome", "Application", "chrome.exe"))
+    add(list, "Chromium", win32.join(local, "Chromium", "Application", "chrome.exe"))
+    add(list, "Chromium", win32.join(pf, "Chromium", "Application", "chrome.exe"))
+    add(list, "360极速浏览器X", win32.join(local, "360ChromeX", "Chrome", "Application", "360ChromeX.exe"))
+    add(list, "360浏览器", win32.join(local, "360Chrome", "Chrome", "Application", "360chrome.exe"))
+    add(list, "360安全浏览器", win32.join(roaming, "secoresdk", "360se6", "Application", "360se.exe"))
+    add(list, "QQ浏览器", win32.join(local, "Tencent", "QQBrowser", "Application", "QQBrowser.exe"))
+    add(list, "Brave", win32.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+    add(list, "Brave", win32.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+    add(list, "Vivaldi", win32.join(local, "Vivaldi", "Application", "vivaldi.exe"))
+    add(list, "Opera", win32.join(local, "Programs", "Opera", "opera.exe"))
+    add(list, "Opera", win32.join(roaming, "Opera Software", "Opera Stable", "opera.exe"))
+    add(list, "搜狗浏览器", win32.join(local, "SogouExplorer", "SogouExplorer.exe"))
+    add(list, "2345浏览器", win32.join(local, "2345Explorer", "2345Explorer.exe"))
+    add(list, "猎豹浏览器", win32.join(local, "liebao", "liebao.exe"))
+    add(list, "Maxthon", win32.join(roaming, "Maxthon3", "Bin", "Maxthon.exe"))
+    add(list, "UC浏览器", win32.join(local, "UCBrowser", "Application", "UCBrowser.exe"))
+    add(list, "夸克浏览器", win32.join(local, "Quark", "Quark.exe"))
+    add(list, "Edge", win32.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"))
+    add(list, "Edge", win32.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"))
+    return dedupe(list)
+  }
+
+  if (platform === "darwin") {
+    return [
+      ["Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+      ["Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"],
+      ["Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+      ["Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+    ].map(([name, path]) => ({ name, path }))
+  }
+
+  return [
+    ["Chrome", posix.join(h, ".config/google-chrome/chrome")],
+    ["Chromium", posix.join(h, ".config/chromium/chrome")],
+    ["Edge", posix.join(h, ".config/microsoft-edge/msedge")],
+  ].map(([name, path]) => ({ name, path }))
+}
+
+function dedupe(list) {
+  const seen = new Set()
+  return list.filter((x) => {
+    const key = x.path.toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync, lookup = registryAppPath, readReg } = {}) {
+  const def = defaultBrowser({ platform, lookup, exists, ...(readReg ? { readReg } : {}) })
+  if (def && isChromiumExe(def.path)) return def
+  return browserCandidates({ platform, env, lookup }).find((b) => exists(b.path)) ?? null
+}
+
+export function selectCookies(cookies, names) {
+  const want = new Set(names)
+  const found = {}
+  for (const c of cookies ?? []) {
+    if (!c?.name || !want.has(c.name)) continue
+    if (typeof c.value !== "string" || c.value === "") continue
+    found[c.name] = c.value
+  }
+  return { header: Object.entries(found).map(([k, v]) => `${k}=${v}`).join("; "), found }
+}
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.unref()
+    srv.on("error", reject)
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+async function getJson(url, timeoutMs = 5000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return res.json()
+}
+
+function cdpSend(ws, id, method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const onMessage = (event) => {
+      let msg
+      try { msg = JSON.parse(String(event.data)) } catch { return }
+      if (msg.id !== id) return
+      ws.removeEventListener("message", onMessage)
+      if (msg.error) reject(new Error(msg.error.message || "CDP error"))
+      else resolve(msg.result)
+    }
+    ws.addEventListener("message", onMessage)
+    ws.send(JSON.stringify({ id, method, params }))
+  })
+}
+
+export async function cdpBanner(pageWsUrl, { text, tone = "error" }) {
+  const ws = new WebSocket(pageWsUrl)
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true })
+    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
+  })
+  try {
+    const payload = JSON.stringify({ text: String(text ?? ""), tone })
+    const expr = `(() => {
+      const P = ${payload};
+      const ID = "__magpie_login_banner__";
+      let el = document.getElementById(ID);
+      if (!el) {
+        el = document.createElement("div");
+        el.id = ID;
+        el.style.cssText = [
+          "position:fixed","left:0","right:0","top:0","z-index:2147483647",
+          "padding:10px 14px","font:14px/1.5 system-ui,-apple-system,'Microsoft YaHei',sans-serif",
+          "color:#fff","box-shadow:0 2px 10px rgba(0,0,0,.25)","white-space:pre-wrap",
+        ].join(";");
+        document.documentElement.appendChild(el);
+      }
+      el.style.background = P.tone === "ok" ? "#0a7d33" : P.tone === "info" ? "#1b5fbf" : "#b3261e";
+      el.textContent = P.text;
+      return true;
+    })()`
+    return await cdpSend(ws, 1, "Runtime.evaluate", { expression: expr, returnByValue: true })
+  } finally {
+    try { ws.close() } catch {}
+  }
+}
+
+async function cdpCookies(pageWsUrl) {
+  const ws = new WebSocket(pageWsUrl)
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true })
+    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
+  })
+  try {
+    await cdpSend(ws, 1, "Network.enable")
+    const result = await cdpSend(ws, 2, "Network.getAllCookies")
+    return result?.cookies ?? []
+  } finally {
+    try { ws.close() } catch {}
+  }
+}
+
+export const _internal = { WIN_EXES, freePort, cdpCookies, cdpBanner }

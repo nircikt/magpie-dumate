@@ -1,0 +1,448 @@
+// index.mjs —— 百度搭子 DuMate 的 magpie 供应商插件（装配层）
+//
+// 九项：
+//   ① config(cfg)                      provider.dumate + 静态兜底模型
+//   ② auth.methods[].authorize()       桌面导入 / 浏览器 CDP / 手动粘贴 Cookie
+//   ③ auth.refresh(auth)               仅 desktop 源重读（合并语义）
+//   ④ auth.loader(getAuth)             baseURL/apiKey/fetch
+//   ⑤ auth.usage(getAuth)              积分额度
+//   ⑥ auth.checkin(getAuth)            每日签到
+//   ⑦ provider.models(provider,{auth}) live /models + 快照三态
+//   ⑧ "chat.headers"(input, output)    会话头
+//   ⑨ 数据字段                          accountId/uid、icon、options
+//
+// 登录修复要点（2026-12-06 实测事故）：
+//   · 登录成功对象用顶层字段（type/access/refresh/expires/accountId/uid），metadata 精简，
+//     对齐本机已验证可保存的插件形状（loomy/zcode）。
+//   · 登录成功时同步写一份凭据副本到 ~/.cache/magpie（src/auth-store.mjs），
+//     宿主重启/回写丢失凭据后可 `magpie-plugin dumate restore` 一键恢复。
+//   · credsOf 三级回退（access 的 cookie: 前缀 → metadata.cookieHeader → cookies 重组）。
+
+import {
+  PROVIDER,
+  PROVIDER_NAME,
+  GATEWAY_BASE,
+  CONSOLE_BASE,
+  LOGIN_URL,
+  ICON,
+  MODELS,
+  staticModels,
+  DESKTOP_SESSION_TTL_MS,
+} from "./src/context.mjs"
+import { buildCookieHeader, extractCsrfToken, hasRequiredCookies, parseCookieHeader, pickEssentialCookies } from "./src/cookie.mjs"
+import {
+  desktopUserDataDir,
+  hasDesktopLogin,
+  readDesktopProfiles,
+  matchProfile,
+  browserCookieLogin,
+} from "./src/desktop.mjs"
+import { getDeviceIdForAccount } from "./src/device.mjs"
+import { createConsoleApi, fetchUserInfo } from "./src/console-api.mjs"
+import { createTokenManager } from "./src/token.mjs"
+import { loadModels, snapshotModels } from "./src/models.mjs"
+import { createChatFetch } from "./src/chat.mjs"
+import { credsOf, metadataOf } from "./src/credential.mjs"
+import { saveAuthBackup } from "./src/auth-store.mjs"
+import { createUsage } from "./src/usage.mjs"
+import { createCheckin } from "./src/checkin.mjs"
+import { CODES, errorResponse } from "./src/http.mjs"
+
+const CONSOLE_HOST = new URL(CONSOLE_BASE).hostname
+
+/** 登录成功对象：顶层字段 + 精简 metadata。 */
+function successOf({ cookieHeader, cookies, uid, displayName, profileId, source, csrftoken }) {
+  const expires = source === "desktop"
+    ? Date.now() + DESKTOP_SESSION_TTL_MS
+    : Date.now() + 7 * 24 * 60 * 60_000 // browser/manual：7 天经验值；refresh 返回 undefined 不误标失效
+  return {
+    type: "success",
+    access: `cookie:${cookieHeader}`,
+    refresh: "",
+    expires,
+    accountId: displayName || "",
+    uid,
+    metadata: {
+      kind: "cookie",
+      cookieHeader,
+      cookies: pickEssentialCookies(cookies),
+      bceAccountId: uid,
+      displayName: displayName || "",
+      profileId: profileId || "",
+      source,
+      csrftoken: csrftoken || "",
+    },
+  }
+}
+
+export const DumateAuthPlugin = async (ctx = {}, _options) => {
+  const option = (key) => ctx?.magpie?.option?.(PROVIDER, key) === true
+  const deviceMode = () => {
+    let v
+    try { v = ctx?.magpie?.option?.(PROVIDER, "device_mode") } catch { v = undefined }
+    if (v === "machine" || v === true) return "machine"
+    return "virtual"
+  }
+
+  // 设备 ID：默认每账号独立虚拟设备
+  let device = null
+  try {
+    device = await getDeviceIdForAccount("", { mode: deviceMode() })
+  } catch {}
+  const deviceId = device?.id ?? ""
+
+  const deviceCache = new Map()
+  const deviceIdFor = async (creds) => {
+    const uid = String(creds?.uid || creds?.bceAccountId || "")
+    if (typeof ctx?.dumate?.deviceIdFor === "function") {
+      try { return String((await ctx.dumate.deviceIdFor(creds)) || "") } catch { return "" }
+    }
+    const mode = deviceMode()
+    const key = `${mode}\n${uid}`
+    let p = deviceCache.get(key)
+    if (!p) {
+      p = getDeviceIdForAccount(uid, { mode }).then((r) => r?.id || "")
+      deviceCache.set(key, p)
+    }
+    try {
+      return (await p) || deviceId
+    } catch {
+      deviceCache.delete(key)
+      return deviceId
+    }
+  }
+
+  const tokenManager = createTokenManager({ deviceId, deviceIdFor })
+
+  const consoleApiFor = (creds) =>
+    createConsoleApi({
+      cookieHeader: creds?.cookieHeader ?? "",
+      csrftoken: creds?.csrftoken ?? "",
+      deviceId,
+      deviceIdFor: () => deviceIdFor(creds),
+    })
+
+  const deps = { consoleApiFor, credsOf, deviceId, deviceIdFor, option, tokenManager }
+  const usageFn = createUsage(deps)
+  const checkinFn = createCheckin(deps)
+
+  let outputLimits = new Map()
+
+  // ── 登录收尾：先打 user/info 校验（redirect manual + Set-Cookie 合并重试）──
+  async function finishLogin({ cookies, source, profileId = "", bceAccountId = "", displayName = "" }) {
+    if (!hasRequiredCookies(cookies)) {
+      return { type: "failed", error: "缺少 bce-sessionid / bce-long-term-sessionid 会话 Cookie" }
+    }
+    let cookieHeader = buildCookieHeader(cookies, CONSOLE_HOST)
+    const csrftoken = extractCsrfToken(cookies, CONSOLE_HOST)
+    const loginDevice = (await deviceIdFor({ uid: bceAccountId })) || deviceId
+    let info
+    try {
+      info = await fetchUserInfo({ cookieHeader, csrftoken, deviceId: loginDevice })
+    } catch (e) {
+      return { type: "failed", error: `登录校验失败：${e?.message ?? e}` }
+    }
+    cookieHeader = info.cookieHeader
+    const uid = String(info.result?.bceAccountId ?? bceAccountId ?? "")
+    if (!uid) return { type: "failed", error: "user/info 未返回 bceAccountId，无法确定账号身份" }
+    const name = String(info.result?.displayName ?? displayName ?? "")
+    const success = successOf({
+      cookieHeader,
+      cookies,
+      uid,
+      displayName: name,
+      profileId,
+      source,
+      csrftoken: info.csrftoken || csrftoken || uid,
+    })
+    // 凭据自持备份（修复「登录了读取不到登录状态」；失败不阻塞登录）
+    try {
+      saveAuthBackup({
+        uid,
+        cookieHeader,
+        csrftoken: success.metadata.csrftoken,
+        bceAccountId: uid,
+        displayName: name,
+        source,
+        profileId,
+        expires: success.expires,
+      })
+    } catch (e) {
+      console.warn("[dumate] 凭据备份写入失败（不影响登录）:", e?.message ?? e)
+    }
+    return success
+  }
+
+  return {
+    // ① 声明 provider + 静态兜底表
+    config(cfg) {
+      cfg.provider ??= {}
+      const was = cfg.provider[PROVIDER] ?? {}
+      cfg.provider[PROVIDER] = {
+        name: PROVIDER_NAME,
+        npm: "@ai-sdk/openai-compatible",
+        api: GATEWAY_BASE,
+        ...was,
+        models: { ...snapshotModels(), ...(was.models ?? {}) },
+      }
+    },
+
+    auth: {
+      provider: PROVIDER,
+      icon: ICON,
+      maxConcurrency: 4,
+      refreshLead: 5 * 60_000,
+
+      options: [
+        {
+          key: "device_mode",
+          label: "与本机同设备",
+          description: "关闭（默认）：每账号独立虚拟设备指纹（推荐）；开启：与本机官方客户端同设备。",
+          default: false,
+        },
+        {
+          key: "show_all_models",
+          label: "显示全部模型",
+          description: "开启后列出自动路由/文心等全部上游模型；默认只列主力聊天模型。",
+          default: false,
+        },
+      ],
+
+      // ② 三种登录方式
+      methods: [
+        {
+          type: "oauth",
+          label: "从 DuMate 桌面客户端导入",
+          get prompts() {
+            const profiles = readDesktopProfiles()
+            if (profiles.length <= 1) return []
+            return [
+              {
+                type: "select",
+                key: "profileId",
+                message: "选择要导入的账号",
+                options: profiles.map((p) => ({
+                  label: p.displayName || p.bceAccountId || p.profileId,
+                  value: p.profileId,
+                })),
+              },
+            ]
+          },
+          async ask(inputs = {}) {
+            if (!Object.hasOwn(inputs, "profileId")) {
+              const profiles = readDesktopProfiles()
+              if (profiles.length > 1) {
+                return {
+                  type: "select",
+                  key: "profileId",
+                  message: "选择要导入的账号",
+                  options: profiles.map((p) => ({
+                    label: p.displayName || p.bceAccountId || p.profileId,
+                    value: p.profileId,
+                  })),
+                }
+              }
+            }
+            return null
+          },
+          async authorize(inputs) {
+            return {
+              url: "https://console.bce.baidu.com/",
+              instructions: "将只读导入本机 DuMate 客户端的登录态（不写客户端目录）。",
+              method: "code",
+              opened: true,
+              async callback() {
+                if (!hasDesktopLogin()) {
+                  return { type: "failed", error: "未找到 DuMate 桌面客户端登录态（auth.json / .cookie-key）" }
+                }
+                const profiles = readDesktopProfiles()
+                if (!profiles.length) return { type: "failed", error: "桌面客户端登录态解密失败或为空" }
+                const chosen = inputs?.profileId
+                  ? profiles.find((p) => p.profileId === inputs.profileId)
+                  : profiles.find((p) => p.active) ?? profiles[0]
+                if (!chosen) return { type: "failed", error: "所选账号不存在" }
+                return finishLogin({
+                  cookies: chosen.cookies,
+                  source: "desktop",
+                  profileId: chosen.profileId,
+                  bceAccountId: chosen.bceAccountId,
+                  displayName: chosen.displayName,
+                })
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "浏览器登录/注册（自动抓 Cookie）",
+          async authorize() {
+            return {
+              url: LOGIN_URL,
+              instructions:
+                "会打开你系统默认浏览器的一个隔离临时配置窗口（不碰日常浏览器数据）；" +
+                "在其中登录百度账号（无账号可先注册，需手机验证码）；登录成功后会跳到 DuMate 网页。" +
+                "窗口在账号导入成功之后才自动关闭——导入失败时窗口保留，顶部会写明原因。",
+              method: "code",
+              opened: true,
+              async callback(_code, { signal } = {}) {
+                try {
+                  const { result } = await browserCookieLogin({
+                    url: LOGIN_URL,
+                    signal,
+                    onCapture: async ({ cookies }) => {
+                      const r = await finishLogin({ cookies, source: "browser" })
+                      if (r?.type === "success") return { done: true, result: r }
+                      return { done: false, error: String(r?.error ?? "账号导入失败") }
+                    },
+                  })
+                  return result
+                } catch (e) {
+                  return { type: "failed", error: String(e?.message ?? e) }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "手动粘贴 Cookie",
+          prompts: [
+            {
+              type: "text",
+              key: "cookie",
+              message: "Cookie 请求头",
+              placeholder: "BAIDUID=…; bce-sessionid=…（console.bce.baidu.com 的完整 Cookie）",
+            },
+          ],
+          async authorize(inputs) {
+            return {
+              url: LOGIN_URL,
+              instructions: "在浏览器登录 console.bce.baidu.com 后，从开发者工具复制完整 Cookie 请求头粘贴。",
+              method: "code",
+              opened: true,
+              async callback(code) {
+                const cookies = parseCookieHeader(code ?? inputs?.cookie ?? "")
+                return finishLogin({ cookies, source: "manual" })
+              },
+            }
+          },
+        },
+      ],
+
+      // ③ 续期：仅 desktop 源重读；uid/profileId 严格隔离；返回合并结果
+      async refresh(auth) {
+        const meta = metadataOf(auth)
+        if (meta.source !== "desktop") return undefined
+        const uid = String(meta.bceAccountId ?? auth?.uid ?? "")
+        const profileId = String(meta.profileId ?? "")
+        if (!uid && !profileId) return undefined
+        const profiles = readDesktopProfiles()
+        const match = matchProfile(profiles, { uid, profileId })
+        if (!match) return undefined
+        const header = buildCookieHeader(match.cookies, CONSOLE_HOST)
+        const raw = String(auth?.access ?? "")
+        const old = raw.startsWith("cookie:") ? raw.slice("cookie:".length) : ""
+        if (!header || header === old) return undefined
+        return {
+          access: `cookie:${header}`,
+          refresh: "",
+          expires: Date.now() + DESKTOP_SESSION_TTL_MS,
+          accountId: match.displayName || auth?.accountId || "",
+          uid: uid || match.bceAccountId,
+          metadata: {
+            ...meta,
+            cookieHeader: header,
+            cookies: pickEssentialCookies(match.cookies),
+            bceAccountId: match.bceAccountId || uid,
+            displayName: match.displayName || meta.displayName || "",
+            profileId: match.profileId || profileId,
+            csrftoken: extractCsrfToken(match.cookies, CONSOLE_HOST) || meta.csrftoken || uid,
+          },
+        }
+      },
+
+      // ④ 请求接管
+      async loader(getAuth) {
+        const auth = await getAuth()
+        if (!auth) return {}
+        const creds = credsOf(auth)
+        if (!creds.cookieHeader) return {}
+        const dev = await deviceIdFor(creds)
+        if (!dev) {
+          return {
+            baseURL: GATEWAY_BASE,
+            apiKey: "dumate",
+            headers: {},
+            fetch: async () =>
+              errorResponse(
+                "DuMate 设备 ID 不可用（插件内部故障，非登录失效）：请重启宿主重试",
+                502,
+                CODES.internalError,
+                { signIn: "kept" },
+              ),
+          }
+        }
+        return {
+          baseURL: GATEWAY_BASE,
+          apiKey: "dumate",
+          headers: {},
+          fetch: createChatFetch({
+            tokenManager,
+            deviceId: dev,
+            deviceIdFor,
+            accountId: creds.bceAccountId,
+            getCreds: async () => credsOf(await getAuth()),
+            getOutputLimit: (model) => outputLimits.get(model),
+          }),
+        }
+      },
+
+      async usage(getAuth, provider) {
+        return usageFn(getAuth, provider)
+      },
+
+      async checkin(getAuth, provider) {
+        return checkinFn(getAuth, provider)
+      },
+    },
+
+    // ⑦ 每账号模型目录：live 为主，三态降级
+    provider: {
+      id: PROVIDER,
+      async models(_provider, { auth } = {}) {
+        const showAll = option("show_all_models")
+        const fallback = snapshotModels()
+        if (!auth) return fallback
+        const creds = credsOf(auth)
+        if (!creds.cookieHeader) return fallback
+        const dev = await deviceIdFor(creds)
+        if (!dev) return fallback
+        try {
+          const bearer = await tokenManager.getBearer(creds)
+          const models = await loadModels({ bearer, deviceId: dev, accountId: creds.bceAccountId })
+          if (!models || !Object.keys(models).length) return fallback
+          outputLimits = new Map(Object.entries(models).map(([id, m]) => [id, m.limit?.output]))
+          return models
+        } catch (e) {
+          if (e?.signIn === "expired") throw e
+          return fallback
+        }
+      },
+    },
+
+    // ⑧ 每请求会话头
+    "chat.headers": async (input, output) => {
+      const id = input?.model?.providerID ?? input?.provider?.info?.id
+      if (id !== PROVIDER || !input?.sessionID) return
+      output.headers["x-dumate-session-id"] = String(input.sessionID).slice(0, 128)
+    },
+  }
+}
+
+// 供测试引用
+export const _internal = {
+  PROVIDER,
+  MODELS,
+  staticModels,
+  successOf,
+}

@@ -1,0 +1,154 @@
+// src/desktop.mjs —— 登录入口：桌面客户端导入 + 受控浏览器 CDP 抓 Cookie
+//
+// 桌面客户端（只读）：%APPDATA%\qianfan-desktop-app\auth.json + .cookie-key → 多 profile 解密。
+// 受控浏览器：开一次性 Chromium profile 走登录页，轮询直到会话 cookie 齐备，
+// 收割全部 cookie；窗口在 onCapture 确认导入成功后才关闭（失败保留可重试）。
+
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { USER_DATA_DIR_NAME } from "./context.mjs"
+import { buildCookieHeader, decryptDesktopCookies, hasRequiredCookies } from "./cookie.mjs"
+import { findBrowser, cdpBanner, _internal as browserInternal } from "./browser-login.mjs"
+
+export function desktopUserDataDir() {
+  if (process.env.DUMATE_USER_DATA_DIR) return process.env.DUMATE_USER_DATA_DIR
+  const appData = process.env.APPDATA || join(process.env.USERPROFILE || "", "AppData", "Roaming")
+  return join(appData, USER_DATA_DIR_NAME)
+}
+
+export function hasDesktopLogin(dir = desktopUserDataDir()) {
+  return existsSync(join(dir, "auth.json")) && existsSync(join(dir, ".cookie-key"))
+}
+
+export function readDesktopProfiles(dir = desktopUserDataDir()) {
+  try {
+    return decryptDesktopCookies(dir)
+  } catch {
+    return []
+  }
+}
+
+export function matchProfile(profiles, { uid = "", profileId = "" } = {}) {
+  if (!uid && !profileId) return null
+  return (
+    (profiles ?? []).find((p) => {
+      if (profileId && p.profileId !== profileId) return false
+      if (uid && p.bceAccountId !== uid) return false
+      return true
+    }) ?? null
+  )
+}
+
+/**
+ * 等「调用方确认导入成功」才放行 —— 窗口在这之前不关。
+ * onCapture 返回 {done:true} 立即返回；{done:false,error} 记住错误继续轮询。
+ */
+export async function waitForCapture({
+  poll, onCapture, timeoutMs, intervalMs = 1_000, retryGapMs = 5_000,
+  signal, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+}) {
+  const deadline = now() + timeoutMs
+  let lastHeader = ""
+  let lastError = ""
+  let lastAttemptAt = -Infinity
+  while (now() < deadline) {
+    if (signal?.aborted) throw new Error("登录已取消")
+    const captured = await poll().catch(() => null)
+    if (captured && typeof captured.header === "string" && captured.header) {
+      const changed = captured.header !== lastHeader
+      const due = lastAttemptAt === -Infinity || now() - lastAttemptAt >= retryGapMs
+      if (changed || due) {
+        lastHeader = captured.header
+        lastAttemptAt = now()
+        const verdict = await onCapture(captured).catch((e) => ({ done: false, error: String(e?.message ?? e) }))
+        if (verdict?.done) return { ...captured, result: verdict.result }
+        lastError = verdict?.error ?? ""
+      }
+    }
+    await sleep(intervalMs)
+  }
+  throw new Error(lastError ? `登录未完成：${lastError}` : "登录超时：没有拿到 bce-sessionid / bce-long-term-sessionid")
+}
+
+/**
+ * 打开一次性 Chromium profile 走登录页，轮询 CDP 直到会话 cookie 齐备，
+ * 返回全部 cookie（Electron 形状）与 onCapture 结果。
+ */
+export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, browser, onCapture }) {
+  const found = browser ?? findBrowser()
+  if (!found?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / 国产壳都没找到）")
+  const profile = mkdtempSync(join(tmpdir(), "dumate-login-"))
+  const port = await browserInternal.freePort()
+  const child = spawn(found.path, [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--no-service-autorun",
+    "--disable-features=msEdgeSyncPromoInFirstRun,msMarketingConsent",
+    url,
+  ], { stdio: "ignore", windowsHide: false })
+
+  const cleanup = () => {
+    try { child.kill() } catch {}
+    try { rmSync(profile, { recursive: true, force: true }) } catch {}
+  }
+  const deadline = Date.now() + timeoutMs
+  try {
+    let pageWs = ""
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error("登录已取消")
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })
+        if (res.ok) {
+          const pages = await res.json()
+          pageWs = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
+          if (pageWs) break
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    if (!pageWs) throw new Error("受控浏览器没有打开调试端口（浏览器可能吞掉了 --remote-debugging-port）")
+
+    const mapCookies = (cookies) => cookies
+      .filter((c) => c?.name && typeof c.value === "string")
+      .map((c) => ({
+        name: c.name,
+        value: c.value,
+        domain: c.domain ?? "",
+        path: c.path ?? "/",
+        secure: !!c.secure,
+        httpOnly: !!c.httpOnly,
+        ...(typeof c.expires === "number" && c.expires > 0 ? { expirationDate: c.expires } : {}),
+      }))
+
+    const poll = async () => {
+      const raw = await browserInternal.cdpCookies(pageWs).catch(() => [])
+      const mapped = mapCookies(raw)
+      if (!hasRequiredCookies(mapped)) return null
+      return { header: buildCookieHeader(mapped, "console.bce.baidu.com"), cookies: mapped }
+    }
+    const banner = async (text, tone) => {
+      try { await cdpBanner(pageWs, { text, tone }) } catch {}
+    }
+    await banner("正在等待你登录百度账号…登录完成会自动导入并关闭本窗口。", "info")
+    const report = async (captured) => {
+      const r = await onCapture(captured)
+      if (r?.done) { await banner("导入成功，窗口即将自动关闭。", "ok"); return r }
+      await banner(`导入还没成功：${r?.error || "未知原因"}
+可以在本窗口换号或重新登录再试，窗口会保留。`, "error")
+      return r
+    }
+    const verdict = onCapture
+      ? await waitForCapture({ poll, onCapture: report, timeoutMs: Math.max(1, deadline - Date.now()), signal })
+      : await waitForCapture({ poll, onCapture: async () => ({ done: true }), timeoutMs: Math.max(1, deadline - Date.now()), signal })
+    return { cookies: verdict.cookies, result: verdict.result }
+  } finally {
+    cleanup()
+  }
+}

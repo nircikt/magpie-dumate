@@ -1,0 +1,44 @@
+{
+  "name": "magpie-dumate-reborn",
+  "version": "0.2.0",
+  "description": "magpie / OpenCode provider plugin for Baidu DuMate (百度搭子): cookie login with self-healing auth backup, gateway chat, live model catalog and daily check-in.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "bin": {
+    "magpie-plugin": "./scripts/cli.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "vendor",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "NOTICE.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "opencode-auth",
+    "provider",
+    "dumate",
+    "baidu",
+    "checkin"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "magpie": {
+    "name": "百度搭子 DuMate",
+    "maxConcurrency": 4,
+    "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAABbklEQVR4nO2b0W3DMAxETwfv0KzQjpTO147UruBO0SIfBVzBcWyTkihd358ji+Sd6FhAFOAfbdKZSU/Xj28E5ev95ZCmNIJoixkcVfzeupM1QO/dQAXxW3p45ObeWdNFiEOV1b+nj1uDo7LUSYhDiEO19s/1EuIQ4hDiEOJM3gHnt2eU5vL6Gc+AuYLwPJeHEexNvHdeRiiiZX62TO6FpQ5CHPa++tZ6CHEIcQhxppLBlxuVtWfUOh66Ay7ZLs372gtCHEIclgqcP7Pe1118Cc4PiraOe0CIQ4hDiMOzE0u9l2vXQ4hDy+QoXWCpgy2Te2DNzwhFtMw7eRcj+7vAGSNaPz5N3wIRxDczIIr4JgZEEl/dgGjiqxoQUXw1A6KKr2JAZPHFDYgu/safI+RKR+V+j88T4hDi0PKHo15Z6uTW4Ijk+ghxuPbhqF2wpotHbu6Ze3rSnsk97w8eLSQ9gkRlT93pTODIHdHrYqEVP3OXl8nfYEAxAAAAAElFTkSuQmCC"
+  },
+  "scripts": {
+    "test": "node --test \"tests/**/*.test.mjs\"",
+    "check": "node --check index.mjs && node --check scripts/cli.mjs"
+  }
+}

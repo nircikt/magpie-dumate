@@ -1,0 +1,176 @@
+// src/device.mjs —— DuMate 设备 ID（X-Dumate-Device-Id）
+// 形状：`1|windows.<64hex>`。官方算法：hex(HMAC-SHA256(key=MachineGuid, msg="qianfan"))。
+// 默认每账号独立虚拟设备（反风控隔离）：首次为某 uid 生成随机 GUID → HMAC 派生 → 持久化。
+// machine 模式才走本机真实链（addon → 纯 JS HMAC → 客户端落盘 → 自持久化）。
+// 只写 ~/.cache/magpie（0600 原子写），不写客户端目录，不发网络请求。
+
+import { createHmac, randomUUID } from "node:crypto"
+import { execFileSync } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { Worker } from "node:worker_threads"
+import { USER_DATA_DIR_NAME } from "./context.mjs"
+import { writeJson } from "./store.mjs"
+
+export const ADDON_PATH = fileURLToPath(new URL("../vendor/device_info.node", import.meta.url))
+export const DEVICE_ID_RE = /^1\|windows\.[0-9a-f]{64}$/
+
+const ADDON_TIMEOUT_MS = 5_000
+
+export function persistedDeviceFile() {
+  return join(homedir(), ".cache", "magpie", "dumate-device.json")
+}
+
+export function deviceUserDataDir() {
+  if (process.env.DUMATE_USER_DATA_DIR) return process.env.DUMATE_USER_DATA_DIR
+  const appData = process.env.APPDATA || join(homedir(), "AppData", "Roaming")
+  return join(appData, USER_DATA_DIR_NAME)
+}
+
+export function clientDeviceIdFile(userDataDir = deviceUserDataDir()) {
+  return join(userDataDir, "qianfan_desk_xdg", "data", "sts", "device_id.json")
+}
+
+export function deriveDeviceIdFromGuid(machineGuid) {
+  const guid = String(machineGuid ?? "").trim()
+  if (!guid) throw new Error("MachineGuid 为空")
+  return `1|windows.${createHmac("sha256", guid).update("qianfan").digest("hex")}`
+}
+
+export function readMachineGuid() {
+  if (process.platform !== "win32") return ""
+  try {
+    const out = execFileSync(
+      "reg",
+      ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"],
+      { encoding: "utf8", timeout: 5_000, windowsHide: true },
+    )
+    const line = out.split("\n").find((l) => /MachineGuid/i.test(l) && /REG_SZ/i.test(l))
+    return line?.split("REG_SZ")[1]?.trim() ?? ""
+  } catch {
+    return ""
+  }
+}
+
+/** 在 worker 里加载官方 addon（纯 N-API），5s 超时保护。 */
+export function deriveWithAddon(addonPath = ADDON_PATH) {
+  return new Promise((resolve, reject) => {
+    if (!existsSync(addonPath)) {
+      reject(new Error(`device_info.node 不存在：${addonPath}`))
+      return
+    }
+    const code = `
+      const { parentPort, workerData } = require("node:worker_threads");
+      (async () => {
+        try {
+          const addon = require(workerData.addonPath);
+          if (typeof addon.deriveDeviceID !== "function") throw new Error("addon 缺少 deriveDeviceID 导出");
+          const id = await addon.deriveDeviceID();
+          parentPort.postMessage({ ok: true, id: String(id ?? "") });
+        } catch (e) {
+          parentPort.postMessage({ ok: false, error: String(e && e.message ? e.message : e) });
+        }
+      })();
+    `
+    let worker
+    try {
+      worker = new Worker(code, { eval: true, workerData: { addonPath } })
+    } catch (e) {
+      reject(e)
+      return
+    }
+    const timer = setTimeout(() => {
+      worker.terminate().catch(() => {})
+      reject(new Error(`device_info.node 派生超时（>${ADDON_TIMEOUT_MS}ms）`))
+    }, ADDON_TIMEOUT_MS)
+    worker.once("message", (msg) => {
+      clearTimeout(timer)
+      worker.terminate().catch(() => {})
+      if (msg?.ok && DEVICE_ID_RE.test(msg.id)) resolve(msg.id)
+      else reject(new Error(msg?.error || `addon 返回形状非法：${String(msg?.id ?? "").slice(0, 24)}…`))
+    })
+    worker.once("error", (e) => {
+      clearTimeout(timer)
+      reject(e)
+    })
+    worker.once("exit", (code) => {
+      clearTimeout(timer)
+      if (code !== 0) reject(new Error(`device worker 退出码 ${code}`))
+    })
+  })
+}
+
+export function readClientDeviceId(file = clientDeviceIdFile()) {
+  try {
+    const v = JSON.parse(readFileSync(file, "utf8"))
+    const id = String(v?.device_id ?? "")
+    return DEVICE_ID_RE.test(id) ? id : ""
+  } catch {
+    return ""
+  }
+}
+
+export function readPersistedDeviceId(file = persistedDeviceFile()) {
+  try {
+    const v = JSON.parse(readFileSync(file, "utf8"))
+    const id = String(v?.id ?? "")
+    return DEVICE_ID_RE.test(id) ? id : ""
+  } catch {
+    return ""
+  }
+}
+
+export function persistDeviceId(id, file = persistedDeviceFile()) {
+  return writeJson(file, { id, at: new Date().toISOString() })
+}
+
+export async function getDeviceId(opts = {}) {
+  const persistFile = opts.persistFile ?? persistedDeviceFile()
+  const attempt = async (fn) => {
+    try {
+      const id = await fn()
+      if (id && DEVICE_ID_RE.test(id)) {
+        persistDeviceId(id, persistFile)
+        return { id, hex: id.slice("1|windows.".length) }
+      }
+    } catch {}
+    return null
+  }
+
+  const viaAddon = await attempt(() => deriveWithAddon(opts.addonPath ?? ADDON_PATH))
+  if (viaAddon) return viaAddon
+  const viaHmac = await attempt(() => {
+    const guid = opts.guid !== undefined ? opts.guid : readMachineGuid()
+    return guid ? deriveDeviceIdFromGuid(guid) : ""
+  })
+  if (viaHmac) return viaHmac
+  const viaClient = await attempt(() => readClientDeviceId(opts.clientFile ?? clientDeviceIdFile()))
+  if (viaClient) return viaClient
+  const viaPersisted = await attempt(() => readPersistedDeviceId(persistFile))
+  if (viaPersisted) return viaPersisted
+
+  throw new Error("无法获取 DuMate 设备 ID：addon / MachineGuid / 客户端落盘 / 本地缓存全部不可用")
+}
+
+export function perAccountDeviceFile(uid) {
+  const safe = String(uid ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "default"
+  return join(homedir(), ".cache", "magpie", `dumate-device-${safe}.json`)
+}
+
+export async function getVirtualDeviceId(uid, opts = {}) {
+  const file = opts.persistFile ?? perAccountDeviceFile(uid)
+  const existing = readPersistedDeviceId(file)
+  const id = existing || deriveDeviceIdFromGuid(opts.guid !== undefined ? opts.guid : randomUUID())
+  if (!existing) persistDeviceId(id, file)
+  return { id, hex: id.slice("1|windows.".length), virtual: true }
+}
+
+export async function getDeviceIdForAccount(uid, opts = {}) {
+  if (opts.mode === "machine") {
+    const r = await getDeviceId(opts)
+    return { ...r, virtual: false }
+  }
+  return getVirtualDeviceId(uid, opts)
+}
