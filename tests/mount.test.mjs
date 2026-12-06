@@ -28,10 +28,10 @@ test("auth.methods: 三种登录方式 + 立即返回形态", async () => {
     assert.equal(m.type, "oauth")
     assert.equal(typeof m.authorize, "function")
   }
-  // 浏览器登录 authorize 返回 method:"code" + opened:true + callback
+  // 浏览器登录 authorize 返回 method:"auto" + opened:true + callback（宿主直接等 callback，不卡 Code 输入）
   const browser = auth.methods.find((m) => m.label.includes("浏览器"))
   const ret = await browser.authorize()
-  assert.equal(ret.method, "code")
+  assert.equal(ret.method, "auto")
   assert.equal(ret.opened, true)
   assert.equal(typeof ret.callback, "function")
 })

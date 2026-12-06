@@ -1,5 +1,11 @@
-// src/checkin.mjs —— 每日签到（loginBonusInfo → loginBonus）
-// loginBonus POST {} 幂等恒成功；积分数取前后 totalPoints 服务端增量，绝不读 POST result。
+// src/checkin.mjs —— 每日流水线：新号福利 → 签到 → 任务 → 抽奖
+// 每一步 best-effort：前一步失败不阻塞后一步；最终汇总成一行 message。
+// 开关：auto_tasks（任务，默认开）、auto_draw（抽奖，默认开）；新号福利恒开（纯正向）。
+// 签到积分数取服务端计数器增量；抽奖只抽免费次数。
+
+import { drawLoop } from "./draw.mjs"
+import { runDailyTasks } from "./tasks.mjs"
+import { claimNewUserBenefit } from "./newuser.mjs"
 
 const INFO_PATH = "/api/dumate/points/loginBonusInfo"
 const BONUS_PATH = "/api/dumate/points/loginBonus"
@@ -19,22 +25,79 @@ export function createCheckin(deps) {
     }
     const creds = deps.credsOf(auth)
     if (!creds.cookieHeader) return { outcome: "ineligible", message: "未登录" }
+
+    const parts = []
+    let outcome = "claimed"
     try {
       const api = deps.consoleApiFor(creds)
-      const before = await api.get(INFO_PATH)
-      const beforeTotal = num(before?.totalPoints)
-      const claimedToday = before?.claimedToday === true || before?.signed === true
-      if (claimedToday) return { outcome: "done", message: "今天已经签到过了" }
-      await api.post(BONUS_PATH, {})
-      const after = await api.get(INFO_PATH)
-      const gained = Math.max(0, num(after?.totalPoints) - beforeTotal)
-      if (gained > 0) return { outcome: "claimed", credit: gained, message: `签到成功 +${gained} 积分` }
-      return { outcome: "done", message: "已签到（本次无新增积分）" }
+
+      // ① 新号福利（每 uid 一次，best-effort）
+      try {
+        const nu = await claimNewUserBenefit({ api, creds })
+        if (nu?.granted) parts.push(`新号福利+${nu.points} 积分`)
+      } catch {}
+
+      // ② 每日签到
+      try {
+        const before = await api.get(INFO_PATH)
+        const beforeTotal = num(before?.totalPoints)
+        const claimedToday = before?.claimedToday === true || before?.signed === true
+        if (claimedToday) {
+          parts.push("今日已签到")
+        } else {
+          await api.post(BONUS_PATH, {})
+          const after = await api.get(INFO_PATH)
+          const gained = Math.max(0, num(after?.totalPoints) - beforeTotal)
+          parts.push(gained > 0 ? `签到+${gained} 积分` : "已签到")
+        }
+      } catch (e) {
+        if (e?.signIn === "expired") {
+          return { outcome: "failed", message: `登录已失效：${e?.message ?? e}` }
+        }
+        parts.push("签到失败")
+      }
+
+      // ③ 成长计划任务（默认开；QUERY_INPUT 代答消耗积分，奖励净正收益）
+      if (deps.option("auto_tasks") !== false) {
+        try {
+          const deviceId = (await deps.deviceIdFor(creds)) || deps.deviceId || ""
+          const r = await runDailyTasks({
+            api,
+            fetchImpl: fetch,
+            creds,
+            tokenManager: deps.tokenManager,
+            deviceId,
+          })
+          if (r.completed > 0) {
+            const rewards = []
+            if (r.rewardPoints > 0) rewards.push(`+${r.rewardPoints} 积分`)
+            if (r.rewardDraws > 0) rewards.push(`+${r.rewardDraws} 抽奖次数`)
+            parts.push(`任务×${r.completed}${rewards.length ? `（${rewards.join("、")}）` : ""}`)
+          }
+          if (r.listFailed) parts.push("任务列表读取失败")
+        } catch {}
+      }
+
+      // ④ 抽奖（默认开；任务奖励的抽奖次数也会被抽掉）
+      if (deps.option("auto_draw") !== false) {
+        try {
+          const deviceId = (await deps.deviceIdFor(creds)) || deps.deviceId || ""
+          const r = await drawLoop({ api, fetchImpl: fetch, creds, deviceId })
+          if (r.error) {
+            parts.push("抽奖失败")
+          } else if (r.draws > 0) {
+            const prizes = r.notes.filter(Boolean).join("；") || "未中奖"
+            parts.push(`抽奖×${r.draws}（${prizes}）`)
+          }
+        } catch {}
+      }
     } catch (e) {
       if (e?.signIn === "expired") {
         return { outcome: "failed", message: `登录已失效：${e?.message ?? e}` }
       }
       return { outcome: "failed", message: `签到失败：${e?.message ?? e}` }
     }
+
+    return { outcome, message: parts.join("；") }
   }
 }

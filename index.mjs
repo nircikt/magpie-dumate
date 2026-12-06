@@ -195,6 +195,18 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
 
       options: [
         {
+          key: "auto_tasks",
+          label: "自动任务",
+          description: "签到后顺手完成成长计划任务（零成本任务直接上报；提问类任务会用 deepseek-v41-flash 代答，每次成本约 1-2 积分，奖励高于成本）。",
+          default: true,
+        },
+        {
+          key: "auto_draw",
+          label: "自动抽奖",
+          description: "每日签到后顺手抽掉当天的免费抽奖次数（中奖自动入账；实物/月卡只提示需在客户端领取）。",
+          default: true,
+        },
+        {
           key: "device_mode",
           label: "与本机同设备",
           description: "关闭（默认）：每账号独立虚拟设备指纹（推荐）；开启：与本机官方客户端同设备。",
