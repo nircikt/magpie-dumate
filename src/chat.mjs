@@ -15,6 +15,7 @@ import {
   DEFAULT_MAX_TOKENS,
 } from "./context.mjs"
 import { CODES, errorResponse, withSignIn } from "./http.mjs"
+import { slimChatBody } from "./body-slim.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
 const IMAGE_INLINE_LIMIT = 10 * 1024 * 1024
@@ -113,7 +114,7 @@ async function mark403LoginBroken(res) {
   return withSignIn(res, "expired")
 }
 
-export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, fetchImpl = fetch, getOutputLimit, deviceIdFor } = {}) {
+export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, fetchImpl = fetch, getOutputLimit, deviceIdFor, slimBody = false } = {}) {
   return async function chatFetch(input, init = {}) {
     const req = input instanceof Request ? input : null
     const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : req?.url ?? ""
@@ -152,6 +153,16 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
       const rewritten = await rewriteChatBody(body, { getOutputLimit, fetchImpl })
       finalBody = rewritten.text
       bodyChanged = rewritten.changed
+      // 无损瘦身（可选）：只折叠可证明重复的消息字节，不丢信息。
+      // DuMate 按 token 计费且网关无会话记忆 —— 长会话每轮重发全部历史，
+      // 这里最多省掉「同一份内容发了多遍」的重复部分。
+      if (slimBody) {
+        const slimmed = slimChatBody(finalBody)
+        if (slimmed !== null) {
+          finalBody = slimmed
+          bodyChanged = true
+        }
+      }
     }
 
     let bearer

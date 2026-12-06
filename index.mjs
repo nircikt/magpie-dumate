@@ -77,6 +77,10 @@ function successOf({ cookieHeader, cookies, uid, displayName, profileId, source,
 
 export const DumateAuthPlugin = async (ctx = {}, _options) => {
   const option = (key) => ctx?.magpie?.option?.(PROVIDER, key) === true
+  // 未设置时返回 undefined（不是 false）：用于「默认开」的开关，显式关才 false。
+  const optionRaw = (key) => {
+    try { return ctx?.magpie?.option?.(PROVIDER, key) } catch { return undefined }
+  }
   const deviceMode = () => {
     let v
     try { v = ctx?.magpie?.option?.(PROVIDER, "device_mode") } catch { v = undefined }
@@ -217,6 +221,12 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
           label: "显示全部模型",
           description: "开启后列出自动路由/文心等全部上游模型；默认只列主力聊天模型。",
           default: false,
+        },
+        {
+          key: "body_dedupe",
+          label: "请求体无损去重",
+          description: "（默认开）对聊天请求做无损瘦身：只折叠逐字节相同的重复消息（相邻重复、重复 system、整段历史重复粘贴），删的是纯重复、不丢任何信息。DuMate 按 token 计费，重复部分不再重复扣费。",
+          default: true,
         },
       ],
 
@@ -406,6 +416,7 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
             accountId: creds.bceAccountId,
             getCreds: async () => credsOf(await getAuth()),
             getOutputLimit: (model) => outputLimits.get(model),
+            slimBody: optionRaw("body_dedupe") !== false,
           }),
         }
       },
