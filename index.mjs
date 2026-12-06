@@ -249,7 +249,7 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
             return {
               url: "https://console.bce.baidu.com/",
               instructions: "将只读导入本机 DuMate 客户端的登录态（不写客户端目录）。",
-              method: "code",
+              method: "auto",
               opened: true,
               async callback() {
                 if (!hasDesktopLogin()) {
@@ -282,7 +282,7 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
                 "会打开你系统默认浏览器的一个隔离临时配置窗口（不碰日常浏览器数据）；" +
                 "在其中登录百度账号（无账号可先注册，需手机验证码）；登录成功后会跳到 DuMate 网页。" +
                 "窗口在账号导入成功之后才自动关闭——导入失败时窗口保留，顶部会写明原因。",
-              method: "code",
+              method: "auto",
               opened: true,
               async callback(_code, { signal } = {}) {
                 try {
@@ -316,9 +316,10 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
           ],
           async authorize(inputs) {
             return {
-              url: LOGIN_URL,
+              // url 置空：宿主不再打开/打印登录页，直接走 prompts + callback 粘贴流程
+              url: "",
               instructions: "在浏览器登录 console.bce.baidu.com 后，从开发者工具复制完整 Cookie 请求头粘贴。",
-              method: "code",
+              method: "auto",
               opened: true,
               async callback(code) {
                 const cookies = parseCookieHeader(code ?? inputs?.cookie ?? "")
