@@ -3,7 +3,7 @@
 把百度「DuMate 搭子」（千帆桌面端个人版）的聊天模型接进 magpie / OpenCode：
 复用百度账号登录态，走官方网关 `dumate-svc.baidu.com`，积分额度、每日签到、模型目录一并接管。
 
-- **包名**：`magpie-dumate-reborn`
+- **包名**：`magpie-dumate`
 - **provider id**：`dumate`（agent 里用 `dumate/<model>` 选模型）
 - **许可**：MIT
 
@@ -26,7 +26,7 @@
 ## 安装
 
 ```bash
-magpie plugin add nircikt/magpie-dumate-reborn
+magpie plugin add nircikt/magpie-dumate
 magpie provider on dumate
 ```
 
@@ -51,8 +51,8 @@ magpie-plugin dumate restore   # 把副本写回 ~/.config/magpie/plugin-auth.js
 然后让宿主重读：
 
 ```bash
-magpie plugin off nircikt/magpie-dumate-reborn
-magpie plugin on  nircikt/magpie-dumate-reborn
+magpie plugin off nircikt/magpie-dumate
+magpie plugin on  nircikt/magpie-dumate
 magpie provider on dumate
 ```
 

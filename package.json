@@ -1,5 +1,5 @@
 {
-  "name": "magpie-dumate-reborn",
+  "name": "magpie-dumate",
   "version": "0.2.0",
   "description": "magpie / OpenCode provider plugin for Baidu DuMate (百度搭子): cookie login with self-healing auth backup, gateway chat, live model catalog and daily check-in.",
   "type": "module",
