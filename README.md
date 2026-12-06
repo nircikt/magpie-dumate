@@ -24,7 +24,7 @@
 
 ```bash
 # magpie 里装（git 源，跟随默认分支）
-magpie plugin add cat-clash/magpie-dumate-reborn
+magpie plugin add nircikt/magpie-dumate-reborn
 magpie provider on dumate
 ```
 
@@ -53,8 +53,8 @@ magpie-plugin dumate restore   # 把副本写回 ~/.config/magpie/plugin-auth.js
 然后让宿主重读：
 
 ```bash
-magpie plugin off cat-clash/magpie-dumate-reborn
-magpie plugin on  cat-clash/magpie-dumate-reborn
+magpie plugin off nircikt/magpie-dumate-reborn
+magpie plugin on  nircikt/magpie-dumate-reborn
 magpie provider on dumate
 ```
 
