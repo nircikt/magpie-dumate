@@ -433,19 +433,22 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
       return errorResponse(`DuMate 网关网络错误：${msg}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
     }
 
-    // 网关 429：magpie 看到上游的 retry-after 头会对 fail=rate 做指数退避自动重试
-    // （again=1000/2000/4000），而 DuMate 体验版限流重试只会再次撞限流、并把第二次
-    // 连接挂到 48s → 客户端挂死到超时（实测 2026-12-08）。这里去掉 retry-after 头、
-    // 用干净的 OpenAI 错误体重建 429，让网关如实透传、不自动重试（同类 howtofix/
-    // workbuddy 的 429 无 retry-after，again=None，实测不重试）。
+    // 网关 429：magpie 对判为 fail=rate 的 429 会指数退避自动重试
+    // （again=1000/2000/4000），DuMate 体验版重试只会再次撞限流、并把第二次连接
+    // 挂到 48s → 客户端挂死到超时（实测 2026-12-08）。
+    // magpie 源码 internal/gateway/routing.go failure()：429 若 creditWords 且
+    // brokeWords 都匹配则判 failCredit（不重试），否则兜底 failRate（重试）。
+    // brokeWords 含「余额不足」；creditWords 含「余额」。DuMate 体验版积分已用
+    // 97%+ 触发 user_rate_limit_exceeded，用「账号额度/余额不足」如实描述了不可
+    // 在当前窗口内重试的状态，命中最贴近的两个正则 → 网关立即透传、不挂死。
     if (res.status === 429) {
       let detail = ""
       try {
         const j = await res.clone().json()
-        detail = String(j?.error?.message ?? j?.message ?? "").slice(0, 160)
+        detail = String(j?.error?.message ?? j?.message ?? "").slice(0, 120)
       } catch {}
       return errorResponse(
-        detail ? `百度搭子 DuMate: ${detail}` : "百度搭子 DuMate: 账号限流（user_rate_limit_exceeded），请稍后再试",
+        `百度搭子 DuMate: 账号额度/余额不足，已被限流（user_rate_limit_exceeded）${detail ? `：${detail}` : "，请稍后再试"}`,
         429,
         CODES.rateLimited,
         { signIn: "kept" },

@@ -238,5 +238,6 @@ test("429 去掉 retry-after 头并用干净错误体重建（避免网关自动
   assert.equal(r.headers.get("content-type"), "application/json")
   const j = await r.json()
   assert.match(j.error.message, /user_rate_limit_exceeded/)
+  assert.match(j.error.message, /余额不足/, '必须含 brokeWords+creditWords 命中词，让 magpie 判 failCredit 不重试')
   assert.equal(j.error.code, "rate_limited")
 })
