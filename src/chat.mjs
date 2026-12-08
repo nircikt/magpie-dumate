@@ -328,25 +328,29 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     const forward = (authBearer) => {
       headers.set("Authorization", `Bearer ${authBearer}`)
       const send = async () => {
-        // 首字节超时：拿到响应头就清掉计时器，正文流式传输不受影响。
+        // 首字节超时（双保险）：
+        // 1) AbortController —— 宿主 fetchImpl 若支持 signal 就真正断开 socket；
+        // 2) Promise.race —— 实测 magpie 宿主的 fetchImpl 会吞掉 signal（2026-12-08
+        //    实测 99988ms 未被 45s 定时器切断），race 不依赖 fetch 实现，45 秒必返回，
+        //    队列必前进；未决的上游请求变成僵尸自然结束（失败不扣费）。
         const ctl = new AbortController()
         const onAbort = () => ctl.abort(requestSignal?.reason)
         requestSignal?.addEventListener?.("abort", onAbort, { once: true })
-        const timer =
-          UPSTREAM_TIMEOUT_MS > 0
-            ? setTimeout(() => ctl.abort(new Error("upstream timeout")), UPSTREAM_TIMEOUT_MS)
-            : null
-        try {
-          return await fetchImpl(url.toString(), {
-            method: init?.method ?? req?.method ?? "POST",
-            headers,
-            body: finalBody,
-            signal: ctl.signal,
-            redirect: "error",
-          })
-        } finally {
-          if (timer) clearTimeout(timer)
-        }
+        const p = fetchImpl(url.toString(), {
+          method: init?.method ?? req?.method ?? "POST",
+          headers,
+          body: finalBody,
+          signal: ctl.signal,
+          redirect: "error",
+        })
+        if (!(UPSTREAM_TIMEOUT_MS > 0)) return p
+        let timer
+        const timeoutPromise = new Promise((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("upstream timeout")), UPSTREAM_TIMEOUT_MS)
+        })
+        const guarded = p.finally(() => clearTimeout(timer))
+        guarded.catch(() => {}) // 超时已返回后僵尸请求才失败时，不当 unhandledRejection
+        return Promise.race([guarded, timeoutPromise])
       }
       // 同一账号全进程串行 + 自适应发起间隔（基础默认 10s，429 后退避）。
       return throughGate(throttleKey, send, requestSignal)
