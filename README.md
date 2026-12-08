@@ -101,7 +101,8 @@ DuMate 网关按 **token（输入 + 输出）计积分**，不是按次。实测
 ## 已知限制
 
 - 上游对账号有用户级限流（`user_rate_limit_exceeded`，HTTP 429）：新账号或当日请求过多时，多数模型会暂时 429，等冷却即可；插件把 429 如实透传给宿主（可重试，不杀账号）。**实测量级（2026-12-08）**：体验版账号 2 分钟内 25 次请求即触发，冷却 >2 小时，而积分余额仍有 97.9%（失败不扣分，跟额度无关）。0.3.1 起插件自己按账号串行 + 30 秒间隔，宿主侧建议同时 `magpie provider set dumate patience=off`——否则 magpie 的 `patience`（默认 1m）会在 429 后自动重试到 `tries=8`、单条烧 41–45 秒，等于限流期间继续打账号。
-- 体验版不是所有模型都开通：`gpt-6-*`（`tp.sdns.baidu.com`）、`glm-54`/`minimax-m4`（千帆）实测回 502，与限流无关。只选实测可用的模型。
+- **模型可用性（2026-12-08 实测定案）**：11 个暴露模型**全部实测 200**（`deepseek-v4-pro` / `deepseek-v41-flash` / `glm-53` / `gpt-6-1-sol` / `gpt-6-2-astra` / `gpt-6-astra` / `gpt-6-sol` / `kimi-k31` / `qwen3.8-max` / `qwen38-flash` / `qwen4-max`）。此前「`gpt-6-*` 体验版 502 未开通」的结论已过时——12-08 复测全部可用（gpt-6-sol 历史 502×5 也已恢复）。推荐主力：`kimi-k31`（2.9s）/ `deepseek-v4-pro`（3.4s）；`gpt-6-2-astra` 偶发 150s 极慢响应，慎作主力。目录里其余 23 个（`deepseek-v4-flash-0731`、`glm-54`、`minimax-m4`、`dm-auto-model/*` 等）未纳入暴露，要用先实测。
+- **magpie 会自动裁剪暴露列表**：目录刷新时，曾失败过的模型可能被移出暴露列表（12-08 18:18 实测 `models` 11 → 7，gpt-6-* 四个被裁，且 provider 被顺手置 off）。被裁的模型**实际仍可调**（网关直通，实测 200）；恢复：`magpie provider models dumate +<model>` 逐个重新暴露 + `magpie provider on dumate`。
 - 推理模型的 `max_tokens` 给小了会得到「空正文」：推理内容计入输出预算，建议 ≥512（上游行为，插件不静默抬高）。
 - 设备 ID 依赖 `vendor/device_info.node`（官方客户端 N-API 模块，随包分发）；不可用时回退纯 JS HMAC 与虚拟设备。
 - **网关无会话记忆**：每轮请求都要带全量历史，长会话的输入 token 会逐轮增长（按 token 计费，越聊越贵）。插件只能去重、不能截断历史；要控成本请在 agent 侧压缩上下文或定期新开会话。
