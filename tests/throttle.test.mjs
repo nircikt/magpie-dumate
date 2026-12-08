@@ -3,6 +3,7 @@
 process.env.MAGPIE_DUMATE_MIN_INTERVAL_MS = "250"
 process.env.MAGPIE_DUMATE_BACKOFF_BASE_MS = "400"
 process.env.MAGPIE_DUMATE_UPSTREAM_TIMEOUT_MS = "150"
+process.env.MAGPIE_DUMATE_BODY_IDLE_MS = "200"
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -187,4 +188,36 @@ test("上游挂住不回 → 首字节超时断开，队列继续（不让一个
   assert.equal(r.status, 504)
   assert.match(await r.text(), /未响应/)
   assert.ok(Date.now() - t0 < 1000, `首字节超时应在 150ms 左右触发，实际 ${Date.now() - t0}ms`)
+})
+test("200 SSE 头只发 keepalive 无正文 → body 空闲超时注入错误并结束流", async () => {
+  // 复现 DuMate 限流真实表现：header 立即 200，body 只有 : keepalive 注释帧，
+  // 真实 data 永不来 —— header 超时（150ms）在此场景根本触发不了。
+  const fetchFn = createChatFetch({
+    tokenManager: { getBearer: async () => "bearer", invalidate() {} },
+    deviceId: "dev-1",
+    accountId: "acct-idle",
+    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-idle" }),
+    fetchImpl: async () => {
+      const enc = new TextEncoder()
+      return new Response(
+        new ReadableStream({
+          start(ctrl) {
+            const t = setInterval(() => {
+              try { ctrl.enqueue(enc.encode(": keepalive\n\n")) } catch { clearInterval(t) }
+            }, 30)
+            setTimeout(() => { clearInterval(t); try { ctrl.close() } catch {} }, 600)
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      )
+    },
+  })
+  const t0 = Date.now()
+  const r = await fetchFn(CHAT_URL, { method: "POST", body })
+  const text = await r.text()
+  const elapsed = Date.now() - t0
+  assert.equal(r.status, 200)
+  assert.match(text, /upstream_timeout/)
+  assert.match(text, /无正文响应/)
+  assert.ok(elapsed < 1000, `body 空闲超时应在 200ms 左右触发，实际 ${elapsed}ms`)
 })

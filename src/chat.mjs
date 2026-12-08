@@ -46,6 +46,60 @@ const BACKOFF_CAP_MS = 300_000
 // 串行队列会被一个挂住的请求整条堵死（后面的模型全部排队超时）。
 // 45 秒拿不到响应头就断开，让队列继续前进；默认 45s，0 = 不限。
 const UPSTREAM_TIMEOUT_MS = envNum("MAGPIE_DUMATE_UPSTREAM_TIMEOUT_MS", 45_000)
+// 正文（SSE body）空闲超时：2026-12-08 实测 DuMate 被限流时先回 200 SSE 头
+// （4.58s 就到，header 超时根本触发不了），随后只发 `: keepalive` 心跳，正文
+// 永远不吐 → 客户端挂死到 70–90s。这里在 body 流上做空闲检测：超过 BODY_IDLE_MS
+// 没有任何真实 data 事件就注入一条报错 SSE 并关闭流，客户端立即拿到结果、队列前进。
+const BODY_IDLE_MS = envNum("MAGPIE_DUMATE_BODY_IDLE_MS", 45_000)
+
+/** 包装 Response.body：SSE 长时间只有 keepalive、无真实 data 时断开。 */
+function withBodyIdleTimeout(res, idleMs) {
+  if (!(idleMs > 0) || !res?.body?.getReader) return res
+  const reader = res.body.getReader()
+  const enc = new TextEncoder()
+  const dec = new TextDecoder()
+  const stream = new ReadableStream({
+    async start(controller) {
+      let timer = null
+      let done = false
+      // 计时从 start 起算：只有「真实 data」到达才重置。纯 keepalive 注释帧
+      // 不续期，否则 DuMate 限流时每 30ms 一个心跳会让超时永远不触发。
+      const arm = () => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          if (done) return
+          done = true
+          try {
+            controller.enqueue(enc.encode(
+              `data: ${JSON.stringify({ error: { message: `DuMate 上游 ${Math.round(idleMs / 1000)} 秒无正文响应（多为账号限流挂起），已断开`, type: "upstream_timeout" } })}\n\n`
+            ))
+            controller.close()
+          } catch {}
+          try { reader.cancel() } catch {}
+        }, idleMs)
+      }
+      arm()
+      try {
+        while (!done) {
+          const { done: eof, value } = await reader.read()
+          if (eof) break
+          // 真实内容 = 出现 "data:" 行（SSE）；纯 keepalive/空白不续期超时。
+          const text = dec.decode(value, { stream: true })
+          if (/(^|\n)data:/.test(text)) arm()
+          if (!done) controller.enqueue(value)
+        }
+      } catch {
+        // 客户端断开或上游异常：收尾即可
+      }
+      if (timer) clearTimeout(timer)
+      if (!done) { try { controller.close() } catch {} }
+    },
+    cancel(reason) {
+      try { reader.cancel(reason) } catch {}
+    },
+  })
+  return new Response(stream, { status: res.status, statusText: res.statusText, headers: res.headers })
+}
 
 // 全进程共享：同一 magpie 进程里无论加载几份插件模块，都排同一队。
 const gates = (globalThis.__magpieDumateGates ??= new Map())
@@ -348,7 +402,8 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
         const timeoutPromise = new Promise((_resolve, reject) => {
           timer = setTimeout(() => reject(new Error("upstream timeout")), UPSTREAM_TIMEOUT_MS)
         })
-        const guarded = p.finally(() => clearTimeout(timer))
+        // header 一到就清 header 定时器；随后用 body 空闲超时兜住「200 头 + keepalive 无正文」的挂死。
+        const guarded = p.then((r) => withBodyIdleTimeout(r, BODY_IDLE_MS)).finally(() => clearTimeout(timer))
         guarded.catch(() => {}) // 超时已返回后僵尸请求才失败时，不当 unhandledRejection
         return Promise.race([guarded, timeoutPromise])
       }

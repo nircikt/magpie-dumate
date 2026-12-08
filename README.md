@@ -130,6 +130,7 @@ node --test tests/schema-fix.test.mjs tests/throttle.test.mjs   # 16 项：400 �
 | `MAGPIE_DUMATE_MIN_INTERVAL_MS` | `10000` | 基础发起间隔；`0` = 只串行不间隔 |
 | `MAGPIE_DUMATE_BACKOFF_BASE_MS` | `30000` | 遇 429 后的退避下限，之后每次 429 翻倍（上限 5 分钟） |
 | `MAGPIE_DUMATE_UPSTREAM_TIMEOUT_MS` | `45000` | 上游**首字节**超时：DuMate 被限流时会把连接挂住 60–90 秒，超时即断、让串行队列继续前进（0 = 不限） |
+| `MAGPIE_DUMATE_BODY_IDLE_MS` | `45000` | **正文空闲**超时（0.3.5）：DuMate 限流时先回 200 SSE 头、随后只发 `: keepalive` 心跳、正文永不吐出，连接挂死；超过此时长没有真实 `data:` 事件就注入报错并结束流，客户端立即拿到结果、队列继续（0 = 不限） |
 
 ## 安全
 
