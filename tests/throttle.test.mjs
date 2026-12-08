@@ -1,6 +1,7 @@
-// tests/throttle.test.mjs —— 验证账号级节流：串行 + 最小发起间隔
-// 注意：间隔在模块加载时读取，所以必须「先设环境变量，再动态 import」。
+// tests/throttle.test.mjs —— 账号级节流：全进程串行 + 自适应间隔 + 可取消
+// 间隔在模块加载时读取，必须「先设环境变量，再动态 import」。
 process.env.MAGPIE_DUMATE_MIN_INTERVAL_MS = "250"
+process.env.MAGPIE_DUMATE_BACKOFF_BASE_MS = "400"
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -9,13 +10,12 @@ const { createChatFetch, _throttleState } = await import("../src/chat.mjs")
 
 const CHAT_URL = "https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions"
 
-function makeFetch(log, { delay = 40 } = {}) {
+function makeFetch(log, { delay = 40, status = 200 } = {}) {
   return async () => {
-    const start = Date.now()
-    log.push({ phase: "start", at: start })
+    log.push({ phase: "start", at: Date.now() })
     await new Promise((r) => setTimeout(r, delay))
     log.push({ phase: "end", at: Date.now() })
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } })
+    return new Response("{}", { status })
   }
 }
 
@@ -31,8 +31,14 @@ function makeFetchFor(account, log, opts) {
 
 const body = JSON.stringify({ model: "deepseek-v41-flash", messages: [{ role: "user", content: "hi" }] })
 
-test("环境变量生效：最小间隔 250ms", () => {
-  assert.equal(_throttleState().minIntervalMs, 250)
+test("环境变量生效：基础间隔 250ms，退避下限 400ms", () => {
+  const s = _throttleState()
+  assert.equal(s.baseIntervalMs, 250)
+  assert.equal(s.backoffFloorMs, 400)
+})
+
+test("闸门挂 globalThis：多份插件模块共享同一条队列", () => {
+  assert.ok(globalThis.__magpieDumateGates instanceof Map, "闸门必须挂在 globalThis 上，否则网关与 GUI 测试各排各的队")
 })
 
 test("并发 3 个请求 → 串行执行，相邻发起间隔 ≥ 250ms", async () => {
@@ -43,16 +49,10 @@ test("并发 3 个请求 → 串行执行，相邻发起间隔 ≥ 250ms", async
   const starts = log.filter((e) => e.phase === "start").map((e) => e.at)
   const ends = log.filter((e) => e.phase === "end").map((e) => e.at)
   assert.equal(starts.length, 3)
-  assert.equal(ends.length, 3)
-
-  // 串行：第 2 个 start 必须在第 1 个 end 之后
-  assert.ok(starts[1] >= ends[0], `第 2 个请求在第一个结束前就发起了：${starts[1]} < ${ends[0]}`)
-  assert.ok(starts[2] >= ends[1], "第 3 个请求在第二个结束前就发起了")
-
-  // 间隔
+  assert.ok(starts[1] >= ends[0], "第 2 个请求在上一个结束前就发起了（没串行）")
+  assert.ok(starts[2] >= ends[1], "第 3 个请求在上一个结束前就发起了（没串行）")
   for (let i = 1; i < starts.length; i++) {
-    const gap = starts[i] - starts[i - 1]
-    assert.ok(gap >= 240, `相邻发起间隔只有 ${gap}ms，小于 250ms`)
+    assert.ok(starts[i] - starts[i - 1] >= 240, `相邻发起间隔只有 ${starts[i] - starts[i - 1]}ms`)
   }
 })
 
@@ -67,20 +67,19 @@ test("不同账号互不阻塞", async () => {
     a(CHAT_URL, { method: "POST", body }),
     b(CHAT_URL, { method: "POST", body }),
   ])
-  // 两个账号并行 → 总耗时应明显小于「3 个串行（2×250ms + 3×40ms ≈ 620ms）」
   const total = Date.now() - t0
   assert.ok(total < 600, `不同账号被互相阻塞了，总耗时 ${total}ms`)
   assert.equal(logA.length, 4)
   assert.equal(logB.length, 2)
 })
 
-test("失败的请求也占一个间隔（限流按请求数算）", async () => {
+test("429 后间隔跳到退避下限（400ms），而不是继续按 250ms 打", async () => {
   const stamps = []
   const fetchFn = createChatFetch({
     tokenManager: { getBearer: async () => "bearer", invalidate() {} },
     deviceId: "dev-1",
-    accountId: "acct-fail",
-    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-fail" }),
+    accountId: "acct-429",
+    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-429" }),
     fetchImpl: async () => {
       stamps.push(Date.now())
       return new Response("rate", { status: 429 })
@@ -91,7 +90,27 @@ test("失败的请求也占一个间隔（限流按请求数算）", async () =>
   assert.equal(r1.status, 429)
   assert.equal(r2.status, 429)
   assert.equal(stamps.length, 2)
-  assert.ok(stamps[1] - stamps[0] >= 240, `429 之后没等够间隔：${stamps[1] - stamps[0]}ms`)
+  assert.ok(stamps[1] - stamps[0] >= 380, `429 后只等了 ${stamps[1] - stamps[0]}ms，没退避`)
+  const st = _throttleState().perKey["acct-429"]
+  assert.ok(st.interval >= 400, `退避间隔应 ≥400ms，实际 ${st.interval}`)
+})
+
+test("客户端取消 → 排队中的请求不发上游（僵尸请求归零）", async () => {
+  const log = []
+  const fetchFn = makeFetchFor("acct-abort", log, { delay: 120 })
+  const ctl = new AbortController()
+
+  const first = fetchFn(CHAT_URL, { method: "POST", body })
+  const second = fetchFn(CHAT_URL, { method: "POST", body, signal: ctl.signal })
+  setTimeout(() => ctl.abort(), 30)
+
+  await first
+  const secondRes = await second
+  // 取消的请求不会发上游：插件直接回一个错误响应（客户端已断开，回什么都不重要）
+  assert.equal(secondRes.status, 504)
+  assert.match(await secondRes.text(), /取消|Abort|timeout/i)
+  // 上游只应被调用一次：第二个在闸门里就被取消，没有发出去
+  assert.equal(log.filter((e) => e.phase === "start").length, 1, "被取消的请求仍然打到了上游")
 })
 
 test("请求体在发出前已被修形（tools 缺 type）", async () => {

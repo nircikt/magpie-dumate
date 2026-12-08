@@ -22,45 +22,91 @@ const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
 const IMAGE_INLINE_LIMIT = 10 * 1024 * 1024
 const IMAGE_FETCH_TIMEOUT_MS = 15_000
 
-// ── 账号级节流（2026-12-08 加）────────────────────────────────────────────
-// 实测：DuMate 体验版对账号是 user_rate_limit_exceeded（HTTP 429），
-// 2 分钟内 25 次请求就把账号打进冷却，2 小时后仍 429。
-// 这里按「账号」串行化 + 强制最小发起间隔，绝不并发、绝不批量。
-// 覆盖：MAGPIE_DUMATE_MIN_INTERVAL_MS（毫秒，0 = 关掉节流，默认 30000）
-const MIN_INTERVAL_MS = (() => {
-  const raw = process.env.MAGPIE_DUMATE_MIN_INTERVAL_MS
-  if (raw === undefined || raw === "") return 30_000
+// ── 账号级节流（2026-12-08 加，0.3.2 重做）─────────────────────────────────
+// 实测：DuMate 体验版对账号是 user_rate_limit_exceeded（HTTP 429）。
+// 0.3.1 的固定 30s 间隔有两个 bug：
+//   ① magpie 的「网关对话」与「GUI 模型测试」各加载一份插件模块，模块级 Map
+//      不共享 → 两条路各自串行、彼此并发 → 上游看到并发 bursts → 429。
+//   ② GUI 测试超时 60s，固定 30s 排队让第 3 个以后必超（no answer in 1m0s）；
+//      且客户端超时断开后排队请求仍照发上游（僵尸请求）继续烧限流额度。
+// 0.3.2：闸门挂 globalThis 全进程共享；间隔自适应（基础 5s 串行，遇 429 跳
+// ≥30s 指数退避，连续 3 次成功回落）；等待响应 AbortSignal，取消即不发上游。
+// 覆盖：MAGPIE_DUMATE_MIN_INTERVAL_MS（基础间隔 ms，0 = 只串行不间隔，默认 5000）
+//       MAGPIE_DUMATE_BACKOFF_BASE_MS（429 后退避下限 ms，默认 30000）
+const envNum = (name, dflt) => {
+  const raw = process.env[name]
+  if (raw === undefined || raw === "") return dflt
   const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 ? n : 30_000
-})()
+  return Number.isFinite(n) && n >= 0 ? n : dflt
+}
+const BASE_INTERVAL_MS = envNum("MAGPIE_DUMATE_MIN_INTERVAL_MS", 5_000)
+const BACKOFF_FLOOR_MS = envNum("MAGPIE_DUMATE_BACKOFF_BASE_MS", 30_000)
+const BACKOFF_CAP_MS = 300_000
 
-/** account -> { tail: Promise, lastStart: number } */
-const gates = new Map()
+// 全进程共享：同一 magpie 进程里无论加载几份插件模块，都排同一队。
+const gates = (globalThis.__magpieDumateGates ??= new Map())
 
 function gateFor(key) {
   let g = gates.get(key)
   if (!g) {
-    g = { tail: Promise.resolve(), lastStart: 0 }
+    g = { tail: Promise.resolve(), lastStart: 0, interval: BASE_INTERVAL_MS, okStreak: 0 }
     gates.set(key, g)
   }
   return g
 }
 
+function abortError() {
+  return Object.assign(new Error("DuMate 请求已取消（客户端断开）"), { name: "AbortError" })
+}
+
+/** 可被 AbortSignal 打断的等待；取消时立刻 reject，不再占用上游发起。 */
+function abortableSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError())
+    const t = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(t)
+      reject(abortError())
+    }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+  })
+}
+
+function retryAfterMs(res) {
+  const h = res?.headers?.get?.("retry-after")
+  if (!h) return 0
+  const sec = Number(h)
+  if (Number.isFinite(sec) && sec >= 0) return sec * 1000
+  const at = Date.parse(h)
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0
+}
+
 /**
- * 同一账号的请求串行执行，且相邻两次「发起」至少间隔 MIN_INTERVAL_MS。
- * 失败的请求也占一个间隔（限流是按请求数算的，不是按成功数）。
+ * 同一账号串行 + 自适应最小发起间隔；失败/429 也占一个间隔。
+ * 客户端取消（signal abort）时立即退出，绝不把已取消的请求发上游。
  */
-function throughGate(key, fn) {
+function throughGate(key, fn, signal) {
   const g = gateFor(key)
   const run = g.tail.then(async () => {
-    const wait = g.lastStart > 0 ? MIN_INTERVAL_MS - (Date.now() - g.lastStart) : 0
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    const wait = g.lastStart > 0 ? g.interval - (Date.now() - g.lastStart) : 0
+    if (wait > 0) await abortableSleep(wait, signal)
+    if (signal?.aborted) throw abortError()
     g.lastStart = Date.now()
-    try {
-      return await fn()
-    } finally {
-      // lastStart 已在发起前写好，这里不再动
+    const res = await fn()
+    if (res?.status === 429) {
+      g.interval = Math.min(BACKOFF_CAP_MS, Math.max(BACKOFF_FLOOR_MS, retryAfterMs(res), g.interval * 2))
+      g.okStreak = 0
+    } else if (res && res.status < 500) {
+      g.okStreak += 1
+      if (g.okStreak >= 3 && g.interval > BASE_INTERVAL_MS) {
+        g.interval = Math.max(BASE_INTERVAL_MS, Math.floor(g.interval / 2))
+        g.okStreak = 0
+      }
     }
+    return res
   })
   g.tail = run.then(() => {}, () => {})
   return run
@@ -68,7 +114,12 @@ function throughGate(key, fn) {
 
 /** 测试/排错用：读当前节流状态。 */
 export function _throttleState() {
-  return { minIntervalMs: MIN_INTERVAL_MS, keys: [...gates.keys()] }
+  return {
+    baseIntervalMs: BASE_INTERVAL_MS,
+    backoffFloorMs: BACKOFF_FLOOR_MS,
+    keys: [...gates.keys()],
+    perKey: Object.fromEntries([...gates.entries()].map(([k, g]) => [k, { interval: g.interval, lastStart: g.lastStart }])),
+  }
 }
 const CHAT_LOGIN_BROKEN = /登录凭证已过期|请重新登录|not\s+logged\s+in|未登录|会话已?失效|session\s+(?:expired|invalid)/i
 
@@ -269,18 +320,19 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     }
 
     const throttleKey = account || c.uid || "dumate"
+    const requestSignal = init?.signal ?? req?.signal
     const forward = (authBearer) => {
       headers.set("Authorization", `Bearer ${authBearer}`)
-      // 同一账号串行 + 最小发起间隔（默认 30s）：绝不并发、绝不批量探测
+      // 同一账号全进程串行 + 自适应发起间隔（基础默认 5s，429 后退避）。
       return throughGate(throttleKey, () =>
         fetchImpl(url.toString(), {
           method: init?.method ?? req?.method ?? "POST",
           headers,
           body: finalBody,
-          signal: init?.signal ?? req?.signal,
+          signal: requestSignal,
           redirect: "error",
         }),
-      )
+      requestSignal)
     }
 
     let res
