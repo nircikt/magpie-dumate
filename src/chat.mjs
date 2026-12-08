@@ -55,6 +55,9 @@ const BODY_IDLE_MS = envNum("MAGPIE_DUMATE_BODY_IDLE_MS", 45_000)
 /** 包装 Response.body：SSE 长时间只有 keepalive、无真实 data 时断开。 */
 function withBodyIdleTimeout(res, idleMs) {
   if (!(idleMs > 0) || !res?.body?.getReader) return res
+  // 错误响应（429/403/5xx）不套空闲等待：其 body 是短 JSON、应立即结束。
+  // 只有 2xx 的 SSE 流才需要 keepalive 空闲检测。
+  if (res.status < 200 || res.status >= 300) return res
   const reader = res.body.getReader()
   const enc = new TextEncoder()
   const dec = new TextDecoder()
@@ -430,6 +433,24 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
       return errorResponse(`DuMate 网关网络错误：${msg}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
     }
 
+    // 网关 429：magpie 看到上游的 retry-after 头会对 fail=rate 做指数退避自动重试
+    // （again=1000/2000/4000），而 DuMate 体验版限流重试只会再次撞限流、并把第二次
+    // 连接挂到 48s → 客户端挂死到超时（实测 2026-12-08）。这里去掉 retry-after 头、
+    // 用干净的 OpenAI 错误体重建 429，让网关如实透传、不自动重试（同类 howtofix/
+    // workbuddy 的 429 无 retry-after，again=None，实测不重试）。
+    if (res.status === 429) {
+      let detail = ""
+      try {
+        const j = await res.clone().json()
+        detail = String(j?.error?.message ?? j?.message ?? "").slice(0, 160)
+      } catch {}
+      return errorResponse(
+        detail ? `百度搭子 DuMate: ${detail}` : "百度搭子 DuMate: 账号限流（user_rate_limit_exceeded），请稍后再试",
+        429,
+        CODES.rateLimited,
+        { signIn: "kept" },
+      )
+    }
     // 网关 401：清缓存 + 换新 token 重试一次
     if (res.status === 401) {
       tokenManager.invalidate(c)

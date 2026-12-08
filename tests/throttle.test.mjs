@@ -221,3 +221,22 @@ test("200 SSE 头只发 keepalive 无正文 → body 空闲超时注入错误并
   assert.match(text, /无正文响应/)
   assert.ok(elapsed < 1000, `body 空闲超时应在 200ms 左右触发，实际 ${elapsed}ms`)
 })
+test("429 去掉 retry-after 头并用干净错误体重建（避免网关自动重试挂死）", async () => {
+  const fetchFn = createChatFetch({
+    tokenManager: { getBearer: async () => "bearer", invalidate() {} },
+    deviceId: "dev-1",
+    accountId: "acct-429",
+    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-429" }),
+    fetchImpl: async () => new Response(
+      JSON.stringify({ error: { message: "user_rate_limit_exceeded. 用户级限流" } }),
+      { status: 429, headers: { "retry-after": "1", "content-type": "application/json" } },
+    ),
+  })
+  const r = await fetchFn(CHAT_URL, { method: "POST", body })
+  assert.equal(r.status, 429)
+  assert.equal(r.headers.get("retry-after"), null, "必须去掉 retry-after，否则网关会指数退避自动重试")
+  assert.equal(r.headers.get("content-type"), "application/json")
+  const j = await r.json()
+  assert.match(j.error.message, /user_rate_limit_exceeded/)
+  assert.equal(j.error.code, "rate_limited")
+})
