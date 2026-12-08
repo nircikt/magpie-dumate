@@ -16,10 +16,60 @@ import {
 } from "./context.mjs"
 import { CODES, errorResponse, withSignIn } from "./http.mjs"
 import { slimChatBody } from "./body-slim.mjs"
+import { fixChatBody } from "./schema-fix.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
 const IMAGE_INLINE_LIMIT = 10 * 1024 * 1024
 const IMAGE_FETCH_TIMEOUT_MS = 15_000
+
+// ── 账号级节流（2026-12-08 加）────────────────────────────────────────────
+// 实测：DuMate 体验版对账号是 user_rate_limit_exceeded（HTTP 429），
+// 2 分钟内 25 次请求就把账号打进冷却，2 小时后仍 429。
+// 这里按「账号」串行化 + 强制最小发起间隔，绝不并发、绝不批量。
+// 覆盖：MAGPIE_DUMATE_MIN_INTERVAL_MS（毫秒，0 = 关掉节流，默认 30000）
+const MIN_INTERVAL_MS = (() => {
+  const raw = process.env.MAGPIE_DUMATE_MIN_INTERVAL_MS
+  if (raw === undefined || raw === "") return 30_000
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : 30_000
+})()
+
+/** account -> { tail: Promise, lastStart: number } */
+const gates = new Map()
+
+function gateFor(key) {
+  let g = gates.get(key)
+  if (!g) {
+    g = { tail: Promise.resolve(), lastStart: 0 }
+    gates.set(key, g)
+  }
+  return g
+}
+
+/**
+ * 同一账号的请求串行执行，且相邻两次「发起」至少间隔 MIN_INTERVAL_MS。
+ * 失败的请求也占一个间隔（限流是按请求数算的，不是按成功数）。
+ */
+function throughGate(key, fn) {
+  const g = gateFor(key)
+  const run = g.tail.then(async () => {
+    const wait = g.lastStart > 0 ? MIN_INTERVAL_MS - (Date.now() - g.lastStart) : 0
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    g.lastStart = Date.now()
+    try {
+      return await fn()
+    } finally {
+      // lastStart 已在发起前写好，这里不再动
+    }
+  })
+  g.tail = run.then(() => {}, () => {})
+  return run
+}
+
+/** 测试/排错用：读当前节流状态。 */
+export function _throttleState() {
+  return { minIntervalMs: MIN_INTERVAL_MS, keys: [...gates.keys()] }
+}
 const CHAT_LOGIN_BROKEN = /登录凭证已过期|请重新登录|not\s+logged\s+in|未登录|会话已?失效|session\s+(?:expired|invalid)/i
 
 const OWNED_HEADERS = [
@@ -149,6 +199,7 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     if (body === undefined && req) body = await req.text()
     let finalBody = body
     let bodyChanged = false
+    let droppedTools = []
     if (typeof body === "string") {
       const rewritten = await rewriteChatBody(body, { getOutputLimit, fetchImpl })
       finalBody = rewritten.text
@@ -162,6 +213,16 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
           finalBody = slimmed
           bodyChanged = true
         }
+      }
+      // 修会让 DuMate 网关 400 的形状：tools[].function.parameters.type 必须是 "object"、
+      // tool_calls[].function.arguments 必须是字符串、空 tools 数组要删掉。
+      const fixed = fixChatBody(finalBody)
+      if (fixed.changed) {
+        finalBody = fixed.text
+        bodyChanged = true
+      }
+      if (fixed.dropped.length) {
+        droppedTools = fixed.dropped
       }
     }
 
@@ -200,15 +261,26 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     headers.set("Baggage", baggage.join(","))
     headers.set("Traceparent", `00-${randomBytes(16).toString("hex")}-${randomBytes(8).toString("hex")}-01`)
 
+    if (droppedTools.length) {
+      // 无法修的 tool 已丢弃，否则整条请求会被网关 400 掉
+      try {
+        console.warn(`[dumate] 丢弃无法修正的 tool 定义：${droppedTools.join(", ")}`)
+      } catch {}
+    }
+
+    const throttleKey = account || c.uid || "dumate"
     const forward = (authBearer) => {
       headers.set("Authorization", `Bearer ${authBearer}`)
-      return fetchImpl(url.toString(), {
-        method: init?.method ?? req?.method ?? "POST",
-        headers,
-        body: finalBody,
-        signal: init?.signal ?? req?.signal,
-        redirect: "error",
-      })
+      // 同一账号串行 + 最小发起间隔（默认 30s）：绝不并发、绝不批量探测
+      return throughGate(throttleKey, () =>
+        fetchImpl(url.toString(), {
+          method: init?.method ?? req?.method ?? "POST",
+          headers,
+          body: finalBody,
+          signal: init?.signal ?? req?.signal,
+          redirect: "error",
+        }),
+      )
     }
 
     let res

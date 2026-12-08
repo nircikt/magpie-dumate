@@ -16,6 +16,8 @@
 | **实时模型目录** | 登录后拉 live `GET /gateway/apis/v1/models`（实测 34 个），按白名单过滤内部路由/嵌入/画图模型；目录接口失败回退内置快照 |
 | **聊天直通** | Cookie → 网关 Bearer token（服务端约 24h，提前 5 分钟刷新）→ `chat/completions`；流式原样直通，不读流、不缓冲 |
 | **请求体适配** | 默认 `max_tokens` 钳 32768（调用方更小值保留）；流式自动补 `stream_options.include_usage`；纯工具 assistant 轮 `content:null`；远程 http(s) 图片本机下载转 data URI（≤10MiB、15s） |
+| **请求体修形（0.3.1）** | 网关比 OpenAI 官方严，`tools[].function.parameters` 必须是 `{"type":"object","properties":{…}}`：缺 `type` 补上、`type` 是数组收敛成单类型、布尔 schema 换成空 object、`required` 剔除非字符串、`tool_calls[].function.arguments` 强制字符串、空 `tools:[]` 连 `tool_choice` 一起删。修完再发，避免 `tools.function.parameters.type must be "object"` 这类 400 |
+| **账号级节流（0.3.1）** | 同一账号的请求**串行**执行，相邻两次发起至少间隔 **30 秒**（`MAGPIE_DUMATE_MIN_INTERVAL_MS` 可调，0 = 关）。体验版账号限流额度极低（实测 2 分钟 25 次请求即触发 `user_rate_limit_exceeded`，冷却 2 小时以上），并发或批量探测只会把自己打进冷却 |
 | **积分额度** | 卡片显示套餐与积分余额（分池统计，只算搭子活跃包），带到期预警；额度数据用于智能路由排序 |
 | **每日签到 + 抽奖** | 自动调用 `loginBonusInfo` / `loginBonus` 领取每日积分（积分数取服务端计数器增量）；签到后顺手抽掉当天免费抽奖次数（`auto_draw` 选项，默认开；中奖自动入账，实物/月卡提示需在 DuMate 客户端领取） |
 | **成长计划任务** | 签到后自动过一遍官方任务板：零成本行为类任务直接上报；提问类任务（`QUERY_INPUT`）用模型代答后上报（成本约 1-2 积分/条，奖励高于成本，模型自动回退）；手机端/邀请类任务不碰。奖励（积分/抽奖次数）自动入账 |
@@ -98,7 +100,8 @@ DuMate 网关按 **token（输入 + 输出）计积分**，不是按次。实测
 
 ## 已知限制
 
-- 上游对账号有用户级限流（`user_rate_limit_exceeded`，HTTP 429）：新账号或当日请求过多时，多数模型会暂时 429，等冷却即可；插件把 429 如实透传给宿主（可重试，不杀账号）。
+- 上游对账号有用户级限流（`user_rate_limit_exceeded`，HTTP 429）：新账号或当日请求过多时，多数模型会暂时 429，等冷却即可；插件把 429 如实透传给宿主（可重试，不杀账号）。**实测量级（2026-12-08）**：体验版账号 2 分钟内 25 次请求即触发，冷却 >2 小时，而积分余额仍有 97.9%（失败不扣分，跟额度无关）。0.3.1 起插件自己按账号串行 + 30 秒间隔，宿主侧建议同时 `magpie provider set dumate patience=off`——否则 magpie 的 `patience`（默认 1m）会在 429 后自动重试到 `tries=8`、单条烧 41–45 秒，等于限流期间继续打账号。
+- 体验版不是所有模型都开通：`gpt-6-*`（`tp.sdns.baidu.com`）、`glm-54`/`minimax-m4`（千帆）实测回 502，与限流无关。只选实测可用的模型。
 - 推理模型的 `max_tokens` 给小了会得到「空正文」：推理内容计入输出预算，建议 ≥512（上游行为，插件不静默抬高）。
 - 设备 ID 依赖 `vendor/device_info.node`（官方客户端 N-API 模块，随包分发）；不可用时回退纯 JS HMAC 与虚拟设备。
 - **网关无会话记忆**：每轮请求都要带全量历史，长会话的输入 token 会逐轮增长（按 token 计费，越聊越贵）。插件只能去重、不能截断历史；要控成本请在 agent 侧压缩上下文或定期新开会话。
@@ -106,10 +109,18 @@ DuMate 网关按 **token（输入 + 输出）计积分**，不是按次。实测
 ## 开发自检
 
 ```bash
-node --test   # 单元测试（cookie 序列化 / 凭据回退 / 登录收尾状态机）
+node --test   # 单元测试（cookie 序列化 / 凭据回退 / 登录收尾状态机 / 请求体修形 / 账号级节流）
 node --check index.mjs
 npm pack --dry-run   # vendor/device_info.node 必须在清单里
 ```
+
+单独跑新增的两组（0.3.1）：
+
+```bash
+node --test tests/schema-fix.test.mjs tests/throttle.test.mjs   # 14 项：400 修形 9 + 节流 5
+```
+
+节流间隔由 `MAGPIE_DUMATE_MIN_INTERVAL_MS` 控制（毫秒，默认 30000，0 = 关）。注意它在**模块加载时**读取，改完要重载插件（`magpie plugin off/on github:nircikt/magpie-dumate`，不重装、不动账号）。
 
 ## 安全
 
