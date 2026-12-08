@@ -39,7 +39,7 @@ const envNum = (name, dflt) => {
   const n = Number(raw)
   return Number.isFinite(n) && n >= 0 ? n : dflt
 }
-const BASE_INTERVAL_MS = envNum("MAGPIE_DUMATE_MIN_INTERVAL_MS", 5_000)
+const BASE_INTERVAL_MS = envNum("MAGPIE_DUMATE_MIN_INTERVAL_MS", 10_000)
 const BACKOFF_FLOOR_MS = envNum("MAGPIE_DUMATE_BACKOFF_BASE_MS", 30_000)
 const BACKOFF_CAP_MS = 300_000
 
@@ -357,7 +357,20 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
         return withSignIn(res, "expired")
       }
     }
-    if (res.status === 403) return mark403LoginBroken(res)
+    // 网关 403：登录失效文案原样上报；否则视为上游 WAF 瞬态拦截
+    // （实测 2026-12-08 gpt-6-astra 偶发 0.6s 内 "site owner has blocked access"），
+    // 等 3 秒重试一次。
+    if (res.status === 403) {
+      const marked = await mark403LoginBroken(res)
+      if (marked.headers.get("x-magpie-sign-in") === "expired") return marked
+      await new Promise((r) => setTimeout(r, 3_000))
+      try {
+        const retried = await forward(bearer)
+        return retried.status === 403 ? mark403LoginBroken(retried) : retried
+      } catch {
+        return marked
+      }
+    }
     return res
   }
 }

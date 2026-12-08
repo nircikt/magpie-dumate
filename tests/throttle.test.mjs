@@ -133,3 +133,39 @@ test("请求体在发出前已被修形（tools 缺 type）", async () => {
   await fetchFn(CHAT_URL, { method: "POST", body: bad })
   assert.equal(seen.tools[0].function.parameters.type, "object")
 })
+
+test("上游 WAF 403 → 等 3s 重试一次；登录失效 403 不重试", async () => {
+  let calls = 0
+  const waf = createChatFetch({
+    tokenManager: { getBearer: async () => "bearer", invalidate() {} },
+    deviceId: "dev-1",
+    accountId: "acct-waf",
+    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-waf" }),
+    fetchImpl: async () => {
+      calls += 1
+      if (calls === 1) return new Response("blocked", { status: 403 })
+      return new Response("{}", { status: 200 })
+    },
+  })
+  const t0 = Date.now()
+  const r = await waf(CHAT_URL, { method: "POST", body })
+  assert.equal(r.status, 200, "WAF 403 应重试一次后成功")
+  assert.equal(calls, 2)
+  assert.ok(Date.now() - t0 >= 2900, "重试前应等 3 秒")
+
+  let loginCalls = 0
+  const expired = createChatFetch({
+    tokenManager: { getBearer: async () => "bearer", invalidate() {} },
+    deviceId: "dev-1",
+    accountId: "acct-expired",
+    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-expired" }),
+    fetchImpl: async () => {
+      loginCalls += 1
+      return new Response(JSON.stringify({ message: "登录凭证已过期" }), { status: 403 })
+    },
+  })
+  const r2 = await expired(CHAT_URL, { method: "POST", body })
+  assert.equal(r2.status, 403)
+  assert.equal(r2.headers.get("x-magpie-sign-in"), "expired")
+  assert.equal(loginCalls, 1, "登录失效 403 不应重试")
+})
