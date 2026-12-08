@@ -2,6 +2,7 @@
 // 间隔在模块加载时读取，必须「先设环境变量，再动态 import」。
 process.env.MAGPIE_DUMATE_MIN_INTERVAL_MS = "250"
 process.env.MAGPIE_DUMATE_BACKOFF_BASE_MS = "400"
+process.env.MAGPIE_DUMATE_UPSTREAM_TIMEOUT_MS = "150"
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -168,4 +169,22 @@ test("上游 WAF 403 → 等 3s 重试一次；登录失效 403 不重试", asyn
   assert.equal(r2.status, 403)
   assert.equal(r2.headers.get("x-magpie-sign-in"), "expired")
   assert.equal(loginCalls, 1, "登录失效 403 不应重试")
+})
+
+test("上游挂住不回 → 首字节超时断开，队列继续（不让一个请求堵死全队）", async () => {
+  const fetchFn = createChatFetch({
+    tokenManager: { getBearer: async () => "bearer", invalidate() {} },
+    deviceId: "dev-1",
+    accountId: "acct-hang",
+    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-hang" }),
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")))
+      }),
+  })
+  const t0 = Date.now()
+  const r = await fetchFn(CHAT_URL, { method: "POST", body })
+  assert.equal(r.status, 504)
+  assert.match(await r.text(), /未响应/)
+  assert.ok(Date.now() - t0 < 1000, `首字节超时应在 150ms 左右触发，实际 ${Date.now() - t0}ms`)
 })

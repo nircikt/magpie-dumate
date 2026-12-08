@@ -42,6 +42,10 @@ const envNum = (name, dflt) => {
 const BASE_INTERVAL_MS = envNum("MAGPIE_DUMATE_MIN_INTERVAL_MS", 10_000)
 const BACKOFF_FLOOR_MS = envNum("MAGPIE_DUMATE_BACKOFF_BASE_MS", 30_000)
 const BACKOFF_CAP_MS = 300_000
+// 上游「首字节」超时：DuMate 被限流时会把连接挂住 60–90 秒才回，
+// 串行队列会被一个挂住的请求整条堵死（后面的模型全部排队超时）。
+// 45 秒拿不到响应头就断开，让队列继续前进；默认 45s，0 = 不限。
+const UPSTREAM_TIMEOUT_MS = envNum("MAGPIE_DUMATE_UPSTREAM_TIMEOUT_MS", 45_000)
 
 // 全进程共享：同一 magpie 进程里无论加载几份插件模块，都排同一队。
 const gates = (globalThis.__magpieDumateGates ??= new Map())
@@ -323,26 +327,48 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     const requestSignal = init?.signal ?? req?.signal
     const forward = (authBearer) => {
       headers.set("Authorization", `Bearer ${authBearer}`)
-      // 同一账号全进程串行 + 自适应发起间隔（基础默认 5s，429 后退避）。
-      return throughGate(throttleKey, () =>
-        fetchImpl(url.toString(), {
-          method: init?.method ?? req?.method ?? "POST",
-          headers,
-          body: finalBody,
-          signal: requestSignal,
-          redirect: "error",
-        }),
-      requestSignal)
+      const send = async () => {
+        // 首字节超时：拿到响应头就清掉计时器，正文流式传输不受影响。
+        const ctl = new AbortController()
+        const onAbort = () => ctl.abort(requestSignal?.reason)
+        requestSignal?.addEventListener?.("abort", onAbort, { once: true })
+        const timer =
+          UPSTREAM_TIMEOUT_MS > 0
+            ? setTimeout(() => ctl.abort(new Error("upstream timeout")), UPSTREAM_TIMEOUT_MS)
+            : null
+        try {
+          return await fetchImpl(url.toString(), {
+            method: init?.method ?? req?.method ?? "POST",
+            headers,
+            body: finalBody,
+            signal: ctl.signal,
+            redirect: "error",
+          })
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+      }
+      // 同一账号全进程串行 + 自适应发起间隔（基础默认 10s，429 后退避）。
+      return throughGate(throttleKey, send, requestSignal)
     }
 
     let res
     try {
       res = await forward(bearer)
     } catch (e) {
-      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
-        return errorResponse(`DuMate 网关等待超时：${e?.message ?? e}`, 504, CODES.upstreamTimeout, { signIn: "kept" })
+      const msg = String(e?.message ?? e)
+      if (/upstream timeout/.test(msg)) {
+        return errorResponse(
+          `DuMate 上游 ${Math.round(UPSTREAM_TIMEOUT_MS / 1000)} 秒未响应（多为账号被限流挂住），已断开让队列继续`,
+          504,
+          CODES.upstreamTimeout,
+          { signIn: "kept" },
+        )
       }
-      return errorResponse(`DuMate 网关网络错误：${e?.message ?? e}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
+      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+        return errorResponse(`DuMate 网关等待超时：${msg}`, 504, CODES.upstreamTimeout, { signIn: "kept" })
+      }
+      return errorResponse(`DuMate 网关网络错误：${msg}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
     }
 
     // 网关 401：清缓存 + 换新 token 重试一次
