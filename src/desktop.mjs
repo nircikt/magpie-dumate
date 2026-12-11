@@ -81,13 +81,16 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
   if (!found?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / 国产壳都没找到）")
   const profile = mkdtempSync(join(tmpdir(), "dumate-login-"))
   let child = null
+  // spawn 失败（路径存在但不可执行 / 权限 / 损坏 exe）是 ChildProcess 的 'error' 事件，
+  // 不监听就变 uncaughtException 打死宿主，登录 callback 也拿不到 failed。
+  let spawnError = null
   const cleanup = async () => {
     if (child) {
       try { child.kill() } catch {}
       // 等浏览器真正退出再删 profile：kill 是异步的，立刻 rmSync 会撞 Windows
       // 文件占用（EBUSY/EPERM）→ 一次性 profile 目录泄漏在 %TEMP%。
       await new Promise((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) return resolve()
+        if (spawnError || child.exitCode !== null || child.signalCode !== null) return resolve()
         const t = setTimeout(resolve, 3_000)
         child.once("exit", () => { clearTimeout(t); resolve() })
       })
@@ -111,9 +114,11 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
       "--disable-features=msEdgeSyncPromoInFirstRun,msMarketingConsent",
       url,
     ], { stdio: "ignore", windowsHide: false })
+    child.on("error", (e) => { spawnError = e })
     let pageWs = ""
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
+      if (spawnError) throw new Error(`受控浏览器启动失败：${spawnError?.message ?? spawnError}`)
       try {
         const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })
         if (res.ok) {
@@ -124,6 +129,7 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
       } catch {}
       await new Promise((r) => setTimeout(r, 300))
     }
+    if (spawnError) throw new Error(`受控浏览器启动失败：${spawnError?.message ?? spawnError}`)
     if (!pageWs) throw new Error("受控浏览器没有打开调试端口（浏览器可能吞掉了 --remote-debugging-port）")
 
     const mapCookies = (cookies) => cookies

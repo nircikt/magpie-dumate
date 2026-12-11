@@ -16,7 +16,10 @@ const TIMEOUT_MS = 8_000
 
 const PRIZE_KEYWORD_RE = /月卡|会员|MacBook|AirPods|实物/i
 
-export function isNonPointsPrize({ prize_type, prize_name } = {}) {
+export function isNonPointsPrize(result) {
+  // 默认参数只挡 undefined；上游成功信封 result:null 会走 here，解构 null 直接抛，
+  // 把一次已抽成功的抽奖误报成失败并中断循环。
+  const { prize_type, prize_name } = result ?? {}
   const type = String(prize_type ?? "").trim().toUpperCase()
   if (type && type !== "POINTS") return true
   return PRIZE_KEYWORD_RE.test(String(prize_name ?? ""))
@@ -26,7 +29,9 @@ export function isNonPointsPrize({ prize_type, prize_name } = {}) {
 export function prizeNoteOf(result) {
   const name = String(result?.prize_name ?? "").trim()
   if (isNonPointsPrize(result)) {
-    return String(result?.prize_type ?? "") === "PHYSICAL"
+    // 与 isNonPointsPrize 同口径大小写不敏感：上游 prize_type 大小写不一致，
+    // 严格 === "PHYSICAL" 会把实物奖品误标成会员权益，丢掉填联系方式的关键提示。
+    return String(result?.prize_type ?? "").trim().toUpperCase() === "PHYSICAL"
       ? `抽中${name || "实物奖品"}（实物，需在 DuMate 客户端填联系方式领取）`
       : `抽中${name || "会员权益"}（会员权益，需在 DuMate 客户端领取）`
   }
@@ -34,7 +39,7 @@ export function prizeNoteOf(result) {
   return ""
 }
 
-/** draw 专用 POST（console ��准头 + X-Bce-Request-Id；头集合与 console-api 同源防漂移）。 */
+/** draw 专用 POST（console 标准头 + X-Bce-Request-Id；头集合与 console-api 同源防漂移）。 */
 export async function consolePostRaw(fetchImpl, creds, deviceId, path, body, extraHeaders = {}) {
   const headers = {
     ...consoleHeaders({ cookieHeader: String(creds.cookieHeader ?? ""), csrftoken: creds.csrftoken, deviceId }),

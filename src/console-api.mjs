@@ -8,6 +8,7 @@ import {
   DESKTOP_UA,
   EXPIRED_API_CODES,
 } from "./context.mjs"
+import { extractCsrfToken, parseCookieHeader } from "./cookie.mjs"
 
 const TIMEOUT_MS = 15_000
 const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in/i
@@ -67,7 +68,7 @@ export async function readConsoleResponse(res, url = "") {
   try {
     text = await res.text()
   } catch (e) {
-    // body 读取错误（连接重置 / 15s signal 覆盖到 body 中���到期）也要进 apiError 信封，
+    // body 读取错误（连接重置 / 15s signal 覆盖到 body 中途到期）也要进 apiError 信封，
     // 否则裸 Error 无 status/code/signIn，调用方按形状分流失效。
     if (e?.name === "TimeoutError" || e?.name === "AbortError") {
       throw apiError(`console 响应正文读取超时：${url}`, { status: 504, code: "upstream_timeout", signIn: "kept", network: true })
@@ -125,7 +126,7 @@ export async function readConsoleResponse(res, url = "") {
       signIn: "expired",
     })
   }
-  // 成功码归一：数值/字符串 0 或 200、success:true、或无 code 但�� result 都算成功，
+  // 成功码归一：数值/字符串 0 或 200、success:true、或无 code 但有 result 都算成功，
   // 避免把字符串成功码 / 省略 code 的正常响应当业务错误抛掉。
   const c = Number(body?.code)
   const okCode = c === 0 || c === 200 || body?.success === true || (body?.code === undefined && body?.result !== undefined)
@@ -258,10 +259,13 @@ export async function fetchUserInfo({ cookieHeader, csrftoken, deviceId, base = 
     try {
       const result = await readConsoleResponse(res, `${base}/api/dumate/user/info`)
       const uid = String(result?.bceAccountId ?? "")
+      // 302 合并 Set-Cookie 后 bce-user-info 可能已轮换：必须从合并后的头重取，
+      // 否则把旧 csrf（或 uid 兜底）写进凭据，后续签到/任务/抽奖 POST 全按错 csrf 被拒。
+      const rotated = extractCsrfToken(parseCookieHeader(header), new URL(base).hostname)
       return {
         result: result ?? {},
         cookieHeader: header,
-        csrftoken: csrftoken || uid,
+        csrftoken: rotated || csrftoken || uid,
       }
     } catch (e) {
       lastError = e

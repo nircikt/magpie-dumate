@@ -18,6 +18,16 @@ function num(value) {
   return Number.isFinite(n) ? n : 0
 }
 
+/** 厂商「没报」与「报了 0」必须分开：null/undefined/布尔/数组/空白串一律 null。
+ *  Number(null)===0 会把显式 null 当成「已用 0」，额度卡虚高、快耗尽账号被排到队首。 */
+function strictNum(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value === "boolean" || typeof value === "object") return null
+  if (typeof value === "string" && !value.trim()) return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
 export function fmtPoints(value) {
   return String(Math.round(num(value) * 100) / 100)
 }
@@ -26,7 +36,13 @@ function toIso(epoch) {
   const n = Number(epoch)
   if (!Number.isFinite(n) || n <= 0) return ""
   const ms = n > 1e12 ? n : n * 1000
-  return new Date(ms).toISOString()
+  // 越界正数（Date 上限 8.64e15）会让 toISOString 抛 RangeError，
+  // 一个畸形到期日就把整张额度卡打成「读取失败」，余额与路由全丢。
+  try {
+    return new Date(ms).toISOString()
+  } catch {
+    return ""
+  }
 }
 
 /** 纯函数：quota_overview.result → magpie usage 形状。 */
@@ -42,9 +58,9 @@ export function computeUsage(result) {
   const pooledUsed = active.reduce((s, p) => s + num(p.usedPoints), 0)
   // 上游 quota_overview 顶层给的是账号总账；分池只覆盖 active 活跃包。
   // 顶层数值有效时优先用顶层，否则退回分池求和（旧接口 / 字段缺失）。
-  const topTotal = Number(r.totalPoints)
-  const topUsed = Number(r.usedPoints)
-  const authoritative = Number.isFinite(topTotal) && topTotal > 0 && Number.isFinite(topUsed) && topUsed >= 0
+  const topTotal = strictNum(r.totalPoints)
+  const topUsed = strictNum(r.usedPoints)
+  const authoritative = topTotal !== null && topTotal > 0 && topUsed !== null && topUsed >= 0
   const total = authoritative ? topTotal : pooledTotal
   const used = authoritative ? topUsed : pooledUsed
   const remaining = Math.max(0, Math.round((total - used) * 100) / 100)

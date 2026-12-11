@@ -9,21 +9,53 @@
 //
 // restore/import 之后让 magpie 重载插件（magpie plugin off/on 或重启）以重读凭据。
 
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { listAuthBackups } from "../src/auth-store.mjs"
-import { readJson, writeJson } from "../src/store.mjs"
+import { writeJson } from "../src/store.mjs"
 import { hasDesktopLogin, readDesktopProfiles, desktopUserDataDir } from "../src/desktop.mjs"
-import { buildCookieHeader, extractCsrfToken } from "../src/cookie.mjs"
+import { buildCookieHeader, extractCsrfToken, cookieFingerprint } from "../src/cookie.mjs"
 import { PROVIDER, CONSOLE_BASE } from "../src/context.mjs"
 
 const CONSOLE_HOST = new URL(CONSOLE_BASE).hostname
 const MAGPIE_HOME = process.env.MAGPIE_HOME || join(homedir(), ".config", "magpie")
 const AUTH_FILE = join(MAGPIE_HOME, "plugin-auth.json")
+// 备份必须放 magpie 目录之外：目录内陌生命名的 *.bak 会被宿主轮换清理掉（H3），
+// 需要回滚时找不到备份，覆盖事故就变成永久丢失。
+const BACKUP_DIR = join(homedir(), ".cache", "magpie", "_backups")
 
+/** 读宿主 auth：文件不存在=空表；存在但损坏/非对象必须抛，绝不能当空表继续写。
+ *  readJson 对 JSON.parse 失败静默回退，用它读再写回会把其它 provider 的账号全抹掉。 */
 function loadHostAuth() {
-  return readJson(AUTH_FILE, {}) ?? {}
+  let raw
+  try {
+    raw = readFileSync(AUTH_FILE, "utf8")
+  } catch (e) {
+    if (e?.code === "ENOENT") return {}
+    throw new Error(`宿主 auth 文件不可读：${e?.message ?? e}`)
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error("plugin-auth.json 不是合法 JSON（半写/损坏）。为免抹掉其它 provider 账号已中止；请先从备份恢复该文件再重试。")
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("plugin-auth.json 不是对象形状。为免抹掉其它 provider 账号已中止；请先从备份恢复该文件再重试。")
+  }
+  return parsed
+}
+
+/** 读宿主 auth 失败即中止（不备份、不写回）。 */
+function hostAuthOrAbort() {
+  try {
+    return loadHostAuth()
+  } catch (e) {
+    console.log(`✗ ${e?.message ?? e}`)
+    process.exitCode = 1
+    return null
+  }
 }
 
 function isDumateKey(k) {
@@ -46,10 +78,36 @@ function keyForNew(host) {
   return k
 }
 
+function findKeyByCookie(host, cookieHeader) {
+  if (!cookieHeader) return ""
+  for (const [k, v] of Object.entries(host)) {
+    if (!isDumateKey(k)) continue
+    const raw = String(v?.access ?? "")
+    const fromAccess = raw.startsWith("cookie:") ? raw.slice("cookie:".length) : ""
+    if (String(v?.metadata?.cookieHeader ?? "") === cookieHeader || fromAccess === cookieHeader) return k
+  }
+  return ""
+}
+
+/** 账号键：uid 优先 → 同 Cookie 复用 → 空 uid 用 Cookie 指纹稳定键 → 最后才随机。
+ *  空 uid（旧版桌面单账号回退）直接随机新建会让重复导入堆出重复账号。 */
+function keyForEntry(host, uid, cookieHeader) {
+  const byUid = findKeyByUid(host, uid)
+  if (byUid) return byUid
+  const byCookie = findKeyByCookie(host, cookieHeader)
+  if (byCookie) return byCookie
+  if (!uid && cookieHeader) {
+    const k = `${PROVIDER}#fp-${cookieFingerprint(cookieHeader)}`
+    if (!(k in host)) return k
+  }
+  return keyForNew(host)
+}
+
 function backupAuthFile() {
   try {
     const original = readFileSync(AUTH_FILE, "utf8")
-    const bak = `${AUTH_FILE}.bak-dumate-restore-${Date.now()}`
+    mkdirSync(BACKUP_DIR, { recursive: true })
+    const bak = join(BACKUP_DIR, `plugin-auth.json.bak-dumate-${Date.now()}`)
     writeFileSync(bak, original, "utf8")
     console.log(`已备份宿主 auth 文件：${bak}`)
   } catch {
@@ -85,7 +143,8 @@ function cmdStatus() {
   for (const b of backups) {
     console.log(`  · uid=${b.uid || "(空)"} name=${JSON.stringify(b.displayName || "")} source=${b.source || "-"} savedAt=${b.savedAt || "-"}`)
   }
-  const host = loadHostAuth()
+  const host = hostAuthOrAbort()
+  if (!host) return
   const entries = Object.entries(host).filter(([k]) => isDumateKey(k))
   console.log(`\n宿主 plugin-auth.json：${entries.length} 条 dumate 账号`)
   for (const [k, v] of entries) {
@@ -116,11 +175,12 @@ function cmdRestore() {
     process.exitCode = 1
     return
   }
+  const host = hostAuthOrAbort()
+  if (!host) return
   backupAuthFile()
-  const host = loadHostAuth()
   let restored = 0
   for (const b of chosen) {
-    const key = findKeyByUid(host, b.uid) || keyForNew(host)
+    const key = keyForEntry(host, b.uid, b.cookieHeader)
     host[key] = entryOf(b)
     restored += 1
     console.log(`已写入 ${key}（uid=${b.uid}）`)
@@ -148,14 +208,15 @@ function cmdImport() {
     process.exitCode = 1
     return
   }
+  const host = hostAuthOrAbort()
+  if (!host) return
   backupAuthFile()
-  const host = loadHostAuth()
   let imported = 0
   for (const p of profiles) {
     const cookieHeader = buildCookieHeader(p.cookies, CONSOLE_HOST)
     if (!cookieHeader) continue
     const uid = p.bceAccountId || ""
-    const key = findKeyByUid(host, uid) || keyForNew(host)
+    const key = keyForEntry(host, uid, cookieHeader)
     host[key] = entryOf({
       cookieHeader,
       uid,

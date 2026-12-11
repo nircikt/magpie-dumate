@@ -184,6 +184,16 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
     return success
   }
 
+  // refresh 轮换 Cookie 后同步自持备份：备份是同一凭据的副本，不跟着更新的话，
+  // 宿主凭据丢失后 restore 会写回已失效的旧 Cookie，自愈流程反而修不好。
+  function syncBackup(fields) {
+    try {
+      saveAuthBackup(fields)
+    } catch (e) {
+      console.warn("[dumate] 凭据备份同步失败（不影响续期）:", e?.message ?? e)
+    }
+  }
+
   return {
     // ① 声明 provider + 静态兜底表
     config(cfg) {
@@ -374,21 +384,33 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
           const raw = String(auth?.access ?? "")
           const old = raw.startsWith("cookie:") ? raw.slice("cookie:".length) : ""
           if (!header || header === old) return undefined
+          const expires = Date.now() + DESKTOP_SESSION_TTL_MS
+          const nextMeta = {
+            ...meta,
+            cookieHeader: header,
+            cookies: pickEssentialCookies(match.cookies),
+            bceAccountId: match.bceAccountId || uid,
+            displayName: match.displayName || meta.displayName || "",
+            profileId: match.profileId || profileId,
+            csrftoken: extractCsrfToken(match.cookies, CONSOLE_HOST) || meta.csrftoken || uid,
+          }
+          syncBackup({
+            uid: uid || match.bceAccountId,
+            cookieHeader: header,
+            csrftoken: nextMeta.csrftoken,
+            bceAccountId: nextMeta.bceAccountId,
+            displayName: nextMeta.displayName,
+            source: "desktop",
+            profileId: nextMeta.profileId,
+            expires,
+          })
           return {
             access: `cookie:${header}`,
             refresh: "",
-            expires: Date.now() + DESKTOP_SESSION_TTL_MS,
+            expires,
             accountId: match.displayName || auth?.accountId || "",
             uid: uid || match.bceAccountId,
-            metadata: {
-              ...meta,
-              cookieHeader: header,
-              cookies: pickEssentialCookies(match.cookies),
-              bceAccountId: match.bceAccountId || uid,
-              displayName: match.displayName || meta.displayName || "",
-              profileId: match.profileId || profileId,
-              csrftoken: extractCsrfToken(match.cookies, CONSOLE_HOST) || meta.csrftoken || uid,
-            },
+            metadata: nextMeta,
           }
         }
 
@@ -428,15 +450,36 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
         }
         if (csrf && csrf !== meta.csrftoken) metaNext.csrftoken = csrf
         if (JSON.stringify(metaNext) !== JSON.stringify(meta)) fresh.metadata = metaNext
+        if (header !== creds.cookieHeader) {
+          syncBackup({
+            uid: oldUid || nextUid,
+            cookieHeader: header,
+            csrftoken: metaNext.csrftoken || csrf,
+            bceAccountId: metaNext.bceAccountId || oldUid || nextUid,
+            displayName: metaNext.displayName || "",
+            source: meta.source || "browser",
+            profileId: metaNext.profileId || "",
+            expires: fresh.expires,
+          })
+        }
         return fresh
       },
 
       // ④ 请求接管
       async loader(getAuth) {
         const auth = await getAuth()
-        if (!auth) return {}
         const creds = credsOf(auth)
-        if (!creds.cookieHeader) return {}
+        // 未登录/凭据丢失必须显式接管回 401：返回 {} = 不接管，宿主会拿占位 apiKey
+        // 直连上游，用户看到上游裸鉴权错误体而不是「请重新登录」（契约 V4）。
+        if (!auth || !creds.cookieHeader) {
+          return {
+            baseURL: GATEWAY_BASE,
+            apiKey: "dumate",
+            headers: {},
+            fetch: async () =>
+              errorResponse("DuMate 未登录", 401, CODES.signInRequired, { signIn: "expired" }),
+          }
+        }
         const dev = await deviceIdFor(creds)
         if (!dev) {
           return {
@@ -487,23 +530,23 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
       async models(_provider, { auth } = {}) {
         const showAll = option("show_all_models")
         const fallback = snapshotModels()
-        // live 失败回退静态时挂 fellBack 标记，宿主才不当成真实 live 目录持久化/裁剪��
+        // live 失败回退静态时挂 fellBack 标记，宿主才不当成真实 live 目录持久化/裁剪。
         const fellBack = () => {
           Object.defineProperty(fallback, Symbol.for("magpie.fellBack"), { value: true, enumerable: false, configurable: true })
           return fallback
         }
-        if (!auth) return fallback
+        if (!auth) return fellBack()
         const creds = credsOf(auth)
-        if (!creds.cookieHeader) return fallback
+        if (!creds.cookieHeader) return fellBack()
         const dev = await deviceIdFor(creds)
-        if (!dev) return fallback
+        if (!dev) return fellBack()
         try {
           const bearer = await tokenManager.getBearer(creds)
           const models = await loadModels({ bearer, deviceId: dev, accountId: creds.bceAccountId, fetchImpl: injectedFetch })
           if (!models || !Object.keys(models).length) return fellBack()
           const catalog = showAll ? models : filterMainModels(models)
           // 过滤后为空说明上游又改名/下线了主力 ID；退回静态快照，
-          // 而不��把全部 live 模型当成「默认主力」暴露出去。
+          // 而不把全部 live 模型当成「默认主力」暴露出去。
           if (!Object.keys(catalog).length) return fellBack()
           const limitKey = String(creds.uid || creds.bceAccountId || "")
           outputLimits.set(limitKey, new Map(Object.entries(catalog).map(([id, m]) => [id, m.limit?.output])))

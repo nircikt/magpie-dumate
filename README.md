@@ -7,6 +7,24 @@
 - **provider id**：`dumate`（agent 里用 `dumate/<model>` 选模型）
 - **许可**：MIT
 
+## 0.3.16 全面自检修复（第八轮）
+
+本轮三路独立 fresh-eyes 审查 + 逐条红证复现，修掉 **12 处真实缺陷**（14 条红证测试先全红后全绿）：
+
+- **csrftoken 写错值（凭据级）**：`extractCsrfToken` 要求 cookie 带 `domain`，而手动粘贴 Cookie 经 `parseCookieHeader` 解析出的形状没有 domain → 永远取不到 `bce-user-info`，回退成 uid 当 csrf；`fetchUserInfo` 在 302 合并 `Set-Cookie` 后也没从新头重取轮换后的 csrf。两者都会让签到/成长任务/抽奖的 console POST 带错 csrf 被拒。现与 `buildCookieHeader` 同口径（无 domain 视为匹配），并在合并后重取。
+- **CLI 覆盖其它 provider 账号（凭据丢失级）**：`loadHostAuth` 用 `readJson(...,{})`，而 `readJson` 对 `JSON.parse` 失败静默回退空表——`plugin-auth.json` 半写/损坏时 `restore/import` 会把除 dumate 外**所有 provider 的账号槽抹掉**。现严格区分「文件不存在=空表」与「存在但损坏/非对象=中止」，损坏即非 0 退出且不写回。
+- **浏览器 spawn 失败崩宿主**：`spawn(found.path,...)` 没挂 `error` 监听，路径存在但不可执行（目录/损坏 exe/权限）时 Node 的 `'error'` 事件变 uncaughtException 打死宿主，登录 callback 也拿不到 failed。现接住并让登录 Promise reject，清理路径不再空等 3s。
+- **refresh 轮换后自持备份不同步**：`saveAuthBackup` 只在登录成功时写；refresh 吸收轮换 Cookie 后不更新副本，宿主凭据丢失后 `restore` 会写回**已失效的旧 Cookie**，自愈流程反而修不好。desktop 与 browser/manual 两条 refresh 路径现同步备份。
+- **额度卡被一个畸形字段毁掉**：`toIso` 对越界正数（Date 上限 8.64e15）无 try/catch，`toISOString()` 抛 RangeError → 整张额度卡变「读取失败」，余额与路由全丢。现越界返回空、不输出 `runsOutAt`。
+- **编造「已用 0」**：`Number(null)===0` 让显式 `usedPoints:null` 通过有效性判据，额度卡虚高、快耗尽账号被排到队首。新增 `strictNum`（null/undefined/布尔/数组/空白串一律 null），厂商没报就退回分池或如实「额度未知」。
+- **实物奖品误标会员权益**：`prizeNoteOf` 仍严格 `=== "PHYSICAL"`，与已归一大小的 `isNonPointsPrize` 口径漂移；上游回小写 `physical` 时丢掉「需填联系方式领取」的关键提示。现两处同口径。
+- **成功抽奖被误报失败**：`isNonPointsPrize({...} = {})` 的默认参数只挡 undefined，成功信封 `result:null` 解构 null 抛 TypeError → `draws` 已 +1 却返回 error 并中断循环，剩余免费次数不再抽。现 null 安全。
+- **未登录 loader 不接管**：`return {}` = 不接管，宿主拿占位 apiKey 直连上游，用户看到上游裸鉴权错误体而非「请重新登录」（契约 V4）。现显式接管回 `401 sign_in_required` + `X-Magpie-Sign-In: expired`，与 `createChatFetch` 内既有 401 同口径。
+- **静态兜底缺 fellBack 标记**：`provider.models` 的无 auth / 无 cookieHeader / 无设备三条早退返回裸静态表，宿主会把它当真实 live 目录持久化/裁剪。现三条都挂 `magpie.fellBack`。
+- **CLI 重复导入产生重复账号**：旧版桌面单账号回退的 `bceAccountId=""`，`findKeyByUid` 对空 uid 返回空 → 每次导入都随机新建键。现按「uid → 同 Cookie 复用 → Cookie 指纹稳定键」取键。
+- **CLI 备份落在会被清理的目录**：备份原写 `MAGPIE_HOME/plugin-auth.json.bak-*`，命中 H3（宿主轮换清理陌生命名 bak），配合上面的覆盖事故会变成永久丢失。现写 `~/.cache/magpie/_backups/`（magpie 目录之外）。
+- 回归测试 **157/157** 通过（新增 R8-1..R8-14 十四条，覆盖上述每一处；先实测 14/14 全红再修至全绿）。
+
 ## 0.3.15 全面自检修复（第六轮）
 
 - **错误体读取 0=不限时语义不一致**：第五轮新增的 `errorBodyText()` 用 `setTimeout(ms)` 做空闲上限，但 `MAGPIE_DUMATE_ERROR_BODY_MS=0` 时 `setTimeout(0)` 会**立即触发**→ 错误体永远读不出（429 永远兜底文案、403 永远判不了失效、400 永远不映射）。而 `UPSTREAM_TIMEOUT_MS` / `BODY_IDLE_MS` 的 0 都是「禁用」语义。统一为 `ms<=0` 不限时直读。

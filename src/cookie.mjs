@@ -102,7 +102,10 @@ export function buildCookieHeader(cookies, hostname = CONSOLE_HOSTNAME) {
 export function extractCsrfToken(cookies, hostname = CONSOLE_HOSTNAME) {
   const found = (cookies ?? []).find((c) => {
     if (c?.name !== "bce-user-info") return false
-    if (!hostname || !c.domain) return false
+    // 与 buildCookieHeader 同口径：无 domain（parseCookieHeader 粘贴头的形状）视为匹配。
+    // 否则手动粘贴 Cookie 永远取不到 csrftoken，回退成 uid，console POST 全被拒。
+    if (!c.domain) return true
+    if (!hostname) return false
     const domain = c.domain.startsWith(".") ? c.domain.slice(1) : c.domain
     return hostname === domain || hostname.endsWith("." + domain)
   })
