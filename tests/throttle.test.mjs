@@ -229,7 +229,7 @@ test("200 SSE 头只发 keepalive 无正文 → body 空闲超时注入错误并
   assert.match(text, /无正文响应/)
   assert.ok(elapsed < 1000, `body 空闲超时应在 200ms 左右触发，实际 ${elapsed}ms`)
 })
-test("429 透传 retry-after 并用干��错误体重建（重试由文案判，不由头判）", async () => {
+test("429 透传 retry-after 并用干净错误体重建（重试由文案判，不由头判）", async () => {
   const fetchFn = createChatFetch({
     tokenManager: { getBearer: async () => "bearer", invalidate() {} },
     deviceId: "dev-1",

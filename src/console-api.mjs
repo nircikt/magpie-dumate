@@ -8,7 +8,7 @@ import {
   DESKTOP_UA,
   EXPIRED_API_CODES,
 } from "./context.mjs"
-import { extractCsrfToken, parseCookieHeader } from "./cookie.mjs"
+import { extractCsrfToken, parseCookieHeader, splitCookieHeader } from "./cookie.mjs"
 
 const TIMEOUT_MS = 15_000
 const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in/i
@@ -180,14 +180,19 @@ export function createConsoleApi({ cookieHeader, csrftoken, deviceId, deviceIdFo
 
 export function mergeSetCookies(cookieHeader, setCookies) {
   const pairs = []
+  // name → 所有出现位置：同名 cookie 可能有多份（.baidu.com 与 .bce.baidu.com 各下发一份
+  // BAIDUID，会同时出现在 console 请求头里）。只记最后一份会把陈旧首份留在头里，
+  // 而服务端按首个取值 → Set-Cookie 轮换静默失效，坏头还被写进凭据长期携带。
   const index = new Map()
-  for (const part of String(cookieHeader ?? "").split(";")) {
+  for (const part of splitCookieHeader(cookieHeader)) {
     const eq = part.indexOf("=")
     if (eq <= 0) continue
     const name = part.slice(0, eq).trim()
     const value = part.slice(eq + 1).trim()
     if (!name) continue
-    index.set(name, pairs.length)
+    const list = index.get(name) ?? []
+    list.push(pairs.length)
+    index.set(name, list)
     pairs.push([name, value])
   }
   for (const sc of setCookies ?? []) {
@@ -211,12 +216,18 @@ export function mergeSetCookies(cookieHeader, setCookies) {
       }
     }
     if (deleting) {
-      if (index.has(name)) { pairs[index.get(name)] = null; index.delete(name) }
+      for (const i of index.get(name) ?? []) pairs[i] = null
+      index.delete(name)
       continue
     }
-    if (index.has(name)) pairs[index.get(name)] = [name, value]
-    else {
-      index.set(name, pairs.length)
+    const list = index.get(name)
+    if (list?.length) {
+      // 保留首份的位置写入新值，其余同名条目全部清掉（服务端按首个取值）。
+      pairs[list[0]] = [name, value]
+      for (const i of list.slice(1)) pairs[i] = null
+      index.set(name, [list[0]])
+    } else {
+      index.set(name, [pairs.length])
       pairs.push([name, value])
     }
   }

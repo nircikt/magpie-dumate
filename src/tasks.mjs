@@ -235,7 +235,11 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
       summary.rewardPoints += num(result?.reward_points)
       summary.rewardDraws += num(result?.reward_count)
     } catch (e) {
-      if (Number(e?.bizCode) === 1000 || /NotInCurrentWindow/i.test(String(e?.message ?? ""))) {
+// Round 9 regression and compatibility guard.
+      // 全仓从未被任何代码赋值 → 恒 undefined 的死分支，退额度只剩英文正则兜底；
+      // 上游回中文文案（「不在当前时间窗」）时正则也不命中，时间窗外的任务被当普通失败：
+      // 白占一次每日 complete 额度 + failed++，挤掉真正能完成的任务，奖励少拿。
+      if (Number(e?.code) === 1000 || /NotInCurrentWindow/i.test(String(e?.message ?? ""))) {
         state.completes -= 1 // 不在时间窗：不耗额度、不计失败
         summary.skipped += 1
       } else {

@@ -18,6 +18,27 @@ const EXCLUDED_INTERNAL_IDS = new Set([
 const INTERNAL_PATTERN = /(?:embedding|reranker|ocr|^llm-mock$|^dumate-image|^tmp\d+-)/i
 const positive = (n) => Number.isSafeInteger(n) && n > 0
 
+/** 上游 limit 字段拒布尔/数组：Number(true)===1、Number(["128000"])===128000，
+ *  裸 Number 会把它们当合法窗口，产出 context=1 这种把请求截成碎片的目录条目。 */
+function strictPositiveInt(value) {
+  if (value === null || value === undefined) return NaN
+  if (typeof value === "boolean" || typeof value === "object") return NaN
+  if (typeof value === "string" && !value.trim()) return NaN
+  const n = Number(value)
+  return positive(n) ? n : NaN
+}
+
+/** 用赋值语义写键会把 "__proto__" 交给 Object.prototype 的 setter：模型从目录里消失，
+ *  且目录对象原型被改 —— 宿主拿 catalog["name"] 之类任意键查询会命中原型上的值。
+ *  模型 id 是上游输入，必须建成自有属性。 */
+function setOwn(target, key, value) {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+  } else {
+    target[key] = value
+  }
+}
+
 function isInternal(id) {
   if (EXCLUDED_INTERNAL_IDS.has(id)) return true
   if (id.startsWith("model-") && id !== "model-text") return true
@@ -63,8 +84,8 @@ function entryOf(id, { name, context, output, input, outputMods, reasoning, tool
 export function liveEntryOf(row) {
   const id = String(row?.id ?? "")
   if (!id || isInternal(id)) return null
-  const context = Number(row?.limit?.input)
-  const output = Number(row?.limit?.output)
+  const context = strictPositiveInt(row?.limit?.input)
+  const output = strictPositiveInt(row?.limit?.output)
   if (!positive(context) || !positive(output)) return null
   const input = modalityList(row?.modalities?.input)
   if (!input.includes("text")) return null
@@ -113,13 +134,13 @@ export async function loadModels({ bearer, deviceId, accountId, fetchImpl = fetc
   const out = {}
   for (const row of rows) {
     const entry = liveEntryOf(row)
-    if (entry) out[entry.id] = entry
+    if (entry) setOwn(out, entry.id, entry)
   }
   if (!Object.keys(out).length) return null
   return out
 }
 
-// 默认只列实���可用的主力聊天模型；show_all_models 打开时返回全部 live 目录。
+// 默认只列实测可用的主力聊天模型；show_all_models 打开时返回全部 live 目录。
 // 2026-12-11：剔除网关 400「required headers invalid」的死模型（BG-*、minimax-m4），
 // 补入实测 200 可用模型；与 context.mjs 静态兜底表一致。
 export const MAIN_CHAT_MODEL_IDS = Object.freeze([

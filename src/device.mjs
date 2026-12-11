@@ -165,10 +165,18 @@ export function perAccountDeviceFile(uid) {
 
 export async function getVirtualDeviceId(uid, opts = {}) {
   const file = opts.persistFile ?? perAccountDeviceFile(uid)
+  const mk = (id) => ({ id, hex: id.slice("1|windows.".length), virtual: true })
   const existing = readPersistedDeviceId(file)
-  const id = existing || deriveDeviceIdFromGuid(opts.guid !== undefined ? opts.guid : randomUUID())
-  if (!existing) persistDeviceId(id, file)
-  return { id, hex: id.slice("1|windows.".length), virtual: true }
+  if (existing) return mk(existing)
+  const id = deriveDeviceIdFromGuid(opts.guid !== undefined ? opts.guid : randomUUID())
+  if (persistDeviceId(id, file)) return mk(id)
+  // 落盘失败（缓存目录不可写/被占用/父路径是文件）时 writeJson 只静默返回 false。
+  // 若照旧返回随机 guid 派生的 id，每个新进程都会换一个新设备 ID ——「每账号稳定虚拟设备」
+  // 失效，上游看到指纹频繁跳变。退回机器级稳定种子派生：跨进程可复现，仍是虚拟号段。
+  let machineSeed = ""
+  try { machineSeed = readMachineGuid() } catch { machineSeed = "" }
+  const stableGuid = opts.guid !== undefined ? opts.guid : `${machineSeed || homedir()}:${String(uid ?? "")}`
+  return mk(deriveDeviceIdFromGuid(stableGuid))
 }
 
 export async function getDeviceIdForAccount(uid, opts = {}) {

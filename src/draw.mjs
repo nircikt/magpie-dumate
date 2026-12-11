@@ -16,6 +16,16 @@ const TIMEOUT_MS = 8_000
 
 const PRIZE_KEYWORD_RE = /月卡|会员|MacBook|AirPods|实物/i
 
+/** 上游「没报剩余次数」与「报了 0」必须分开：null/undefined/布尔/对象/空白串一律 null。
+ *  Number(null)===0 会被当成「抽完了」，当天还有免费次数却提前停抽（与 usage.strictNum 同口径）。 */
+function strictCount(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value === "boolean" || typeof value === "object") return null
+  if (typeof value === "string" && !value.trim()) return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
 export function isNonPointsPrize(result) {
   // 默认参数只挡 undefined；上游成功信封 result:null 会走 here，解构 null 直接抛，
   // 把一次已抽成功的抽奖误报成失败并中断循环。
@@ -100,7 +110,7 @@ export async function drawLoop({ api, fetchImpl = fetch, creds, deviceId, maxDra
   let draws = 0
   try {
     const st = await api.get(DRAW_STATUS, { source: "pc" })
-    let remaining = Number(st?.remaining_draws ?? 0)
+    let remaining = strictCount(st?.remaining_draws) ?? 0
     while (remaining > 0 && draws < maxDraws) {
       const reqId = randomUUID()
       const result = await consolePostRaw(
@@ -114,8 +124,8 @@ export async function drawLoop({ api, fetchImpl = fetch, creds, deviceId, maxDra
       draws += 1
       const note = prizeNoteOf(result)
       if (note) notes.push(note)
-      const next = Number(result?.remaining_draws)
-      remaining = Number.isFinite(next) ? next : remaining - 1
+      const next = strictCount(result?.remaining_draws)
+      remaining = next ?? remaining - 1
     }
     if (draws === 0) notes.push("今日无免费抽奖次数")
     return { draws, notes }

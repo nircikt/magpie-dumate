@@ -131,7 +131,7 @@ test("R6：errorBodyText ms<=0 表示不限时，正常读完整个 body（不�
 test("R6：errorBodyText 超大错误体按 64KB 上限截断并取消读取（防 OOM）", async () => {
   const canceled = { v: false }
   const big = new Uint8Array(256 * 1024).fill(0x61) // 256KB 'a'
-  // pull 持续供数、不 close：模拟网络上源源��断的超大错误体，截断后 cancel 才能真正中止源。
+  // pull 持续供数、不 close：模拟网络上源源不断的超大错误体，截断后 cancel 才能真正中止源。
   const body = new ReadableStream({
     pull(c) { c.enqueue(big) },
     cancel() { canceled.v = true },
@@ -149,7 +149,7 @@ test("R7：errorBodyText 截断 clone 分支后，原响应 body 仍完整可读
   assert.ok(truncated !== null && truncated.length <= 64 * 1024 + 8, "clone 分支应被截断")
   // 关键：原 res.body 未被消费/取消，必须仍能完整读出（403/400 透传依赖此性质）。
   const original = await res.text()
-  assert.equal(original.length, full.length, "原 body 不得被 clone 截���吞掉")
+  assert.equal(original.length, full.length, "原 body 不得被 clone 截断吞掉")
   assert.equal(original, full)
 })
 

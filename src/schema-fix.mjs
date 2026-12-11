@@ -9,7 +9,18 @@
 //   · tool_calls[].function.arguments 必须是字符串
 // 这里只做「让它合法」的等价改写，不改语义、不删用户内容。
 
-/** 递归把 JSON Schema 修成后端认的形状。返回新对象（不改原对象）。 */
+/** 用赋值语义写键会把 "__proto__" 交给 Object.prototype 的 setter：键本身丢失、
+ *  目标对象的原型被改（参数名 / def 名由外部输入决定，JSON.parse 会把它带成自有键）。
+ *  必须建成自有属性，否则 required 里还留着这个名字 → 严格后端必 400。 */
+function setOwn(target, key, value) {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+  } else {
+    target[key] = value
+  }
+}
+
+/** Recursive schema compatibility transform; returns a new object. */
 export function fixJsonSchema(schema, depth = 0) {
   if (depth > 12) return { type: "object", properties: {} }
   // 布尔 schema（true / false）在 OpenAI 里合法，这些后端不认
@@ -21,20 +32,32 @@ export function fixJsonSchema(schema, depth = 0) {
   }
   const out = { ...schema }
 
-  // type：数组 → 取第一个非 null 的具体类型；"null" 单独 → object
+  // type：数组 → 取第一个非 null 的具体类型。
+  // 注意 {"type":"null"} 必须原样保留：它是 anyOf:[T,null] 里合法的「可为空」分支，
+  // 改成 object 会把联合语义改掉。
   if (Array.isArray(out.type)) {
     const first = out.type.find((t) => typeof t === "string" && t !== "null")
     out.type = typeof first === "string" ? first : "object"
   }
   if (typeof out.type !== "string" || !out.type) {
-    // 有 properties/required 就一定是 object；有 items 是 array；否则按 object 兜底
-    out.type = out.properties || out.required ? "object" : out.items !== undefined ? "array" : "string"
+    // 有 properties/required 就一定是 object；有 items 是 array；
+    // 有组合键就从分支推断，分支类型不一致（string|number 这种联合）就**不设 type**：
+    // 硬塞 "string" 会与 anyOf:[number,null] 矛盾成不可满足 schema（网关照样 400，
+    // 而且模型再也产不出合法参数），oneOf 的另一半分支也会被静默砍掉。
+    // 没有 type 的 JSON Schema 本身合法；顶层 parameters 的 object 由 fixTool 保证。
+    const combo = ["anyOf", "oneOf", "allOf"].find((k) => Array.isArray(out[k]) && out[k].length)
+    if (out.properties || out.required) out.type = "object"
+    else if (out.items !== undefined) out.type = "array"
+    else if (combo) {
+      // 组合键自身就是约束；不再添加 type（包括 nullable 联合，不能在外层排除 null）。
+      delete out.type
+    } else out.type = "string"
   }
 
   if (out.properties && typeof out.properties === "object" && !Array.isArray(out.properties)) {
     const props = {}
     for (const [k, v] of Object.entries(out.properties)) {
-      props[k] = fixJsonSchema(v, depth + 1)
+      setOwn(props, k, fixJsonSchema(v, depth + 1))
     }
     out.properties = props
   } else if (out.type === "object") {
@@ -85,7 +108,12 @@ export function inlineLocalRefs(schema) {
     if (typeof ref !== "string") return undefined
     const m = ref.match(/^#\/(?:\$defs|definitions)\/(.+)$/)
     if (!m) return undefined
-    return defs[m[1]]
+    // JSON Pointer 转义：~1 = "/"，~0 = "~"（顺序不能反）。不解就找不到名字含 / 或 ~ 的 def，
+    // 参数被降级成 {} → 再被兜底成 string，工具静默废掉。
+    const key = m[1].replace(/~1/g, "/").replace(/~0/g, "~")
+    // 只认自有属性：defs["__proto__"] / ["constructor"] / ["toString"] 会命中
+    // Object.prototype 上的东西，被当成合法 target 内联进 schema。
+    return Object.hasOwn(defs, key) ? defs[key] : undefined
   }
   const walk = (node, seen) => {
     if (!node || typeof node !== "object") return node
@@ -101,7 +129,7 @@ export function inlineLocalRefs(schema) {
       return rest
     }
     const out = {}
-    for (const [k, v] of Object.entries(node)) out[k] = walk(v, seen)
+    for (const [k, v] of Object.entries(node)) setOwn(out, k, walk(v, seen))
     return out
   }
   return walk(schema, new Set())
@@ -207,12 +235,23 @@ export function fixChatBody(bodyText) {
     }
   }
 
-  // ② tool_choice 指向被丢弃的工具时删掉，免得后端报未知工具
-  if (body.tool_choice && typeof body.tool_choice === "object") {
+  // ② tool_choice：名字必须与「规范化 + 截断」后的工具名同步，且只有指向最终没被保留的
+  //    工具时才删。原来按 dropped.includes(原名) 判有两处错：
+  //    · 重名工具丢掉第二个时 dropped 里就有保留工具的名字 → 仍然有效的强制选工具被误删成 auto；
+  //    · 工具名被规范化（get.weather → get_weather）或截断到 64 字符时完全不同步 →
+  //      tool_choice 指向不存在的工具，网关 400（正是本模块要防的事故）。
+  if (Array.isArray(body.tools) && body.tool_choice && typeof body.tool_choice === "object") {
     const n = body.tool_choice?.function?.name
-    if (typeof n === "string" && dropped.includes(n)) {
-      delete body.tool_choice
-      changed = true
+    if (typeof n === "string") {
+      const norm = n.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)
+      const kept = body.tools.some((t) => t?.function?.name === norm)
+      if (!kept) {
+        delete body.tool_choice
+        changed = true
+      } else if (norm !== n) {
+        body.tool_choice = { ...body.tool_choice, function: { ...body.tool_choice.function, name: norm } }
+        changed = true
+      }
     }
   }
 

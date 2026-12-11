@@ -70,6 +70,17 @@ const ERROR_BODY_MS = envNum("MAGPIE_DUMATE_ERROR_BODY_MS", 10_000)
 // 错误体体积上限：防上游回超大错误体把内存读爆（错误体通常 <1KB）。
 const MAX_ERROR_BODY_BYTES = 64 * 1024
 
+/** 读/改 body 后重建 Response 必须删压缩头与长度头（契约 U2，不只错误路径）：
+ *  fetch 已把 body 解压，content-encoding/content-length 描述的是**线上字节**，
+ *  不是我们交回的解码文本。留着它们，客户端会拿明文当 gzip/br 再解一次而报错，
+ *  或按压缩后的长度截断。SSE 包装还会追加错误帧，长度更不可能对。 */
+function decodedHeaders(res) {
+  const h = new Headers(res.headers)
+  h.delete("content-encoding")
+  h.delete("content-length")
+  return h
+}
+
 /** 包装 Response.body：SSE 长时间只有 keepalive、无真实 data 时断开。
  *  只套 text/event-stream 的 2xx；JSON/二进制原样交回（JSON 另走归一化）。
  *  pull 驱动泵：客户端要一块才读一块，保留背压，不提前贪婪抽干上游。 */
@@ -130,7 +141,7 @@ function withBodyIdleTimeout(res, idleMs) {
       try { reader.cancel(reason)?.catch?.(() => {}) } catch {}
     },
   })
-  return new Response(stream, { status: res.status, statusText: res.statusText, headers: res.headers })
+  return new Response(stream, { status: res.status, statusText: res.statusText, headers: decodedHeaders(res) })
 }
 
 // 全进程共享：同一 magpie 进程里无论加载几份插件模块，都排同一队。
@@ -328,7 +339,7 @@ async function persistGate(key, g) {
   try {
     release = await acquireFileLock(key, null)
   } catch {
-    // 锁不可用时仍尽力落盘；不能因为状态文件问题把已成功的请求变成失��。
+    // 锁不可用时仍尽力落盘；不能因为状态文件问题把已成功的请求变成失败。
     await writeSharedGate(key, { lastStart: g.lastStart, interval: g.interval, okStreak: g.okStreak, updatedAt: Date.now() })
     return
   }
@@ -480,10 +491,25 @@ export async function rewriteChatBody(bodyText, { getOutputLimit, fetchImpl = fe
   const cap = Number.isSafeInteger(modelCap) && modelCap > 0
     ? Math.min(DEFAULT_MAX_TOKENS, modelCap)
     : DEFAULT_MAX_TOKENS
-  const hasMax = Number.isFinite(body.max_tokens)
-  const hasMaxCompletion = Number.isFinite(body.max_completion_tokens)
-  if (hasMax && body.max_tokens > cap) { body.max_tokens = cap; changed = true }
-  if (hasMaxCompletion && body.max_completion_tokens > cap) { body.max_completion_tokens = cap; changed = true }
+  // 调用方可能发字符串型限额（非规范客户端）。Number.isFinite("100") 为 false 会被当成
+  // 「没给限额」而覆盖成默认 32768 —— 把调用方明确要的小限额放大几百倍。先归一再比较。
+  const asLimit = (v) => {
+    if (typeof v === "number") return Number.isFinite(v) ? v : null
+    if (typeof v === "string" && v.trim() && Number.isFinite(Number(v))) return Number(v)
+    return null
+  }
+  const maxVal = asLimit(body.max_tokens)
+  const maxCompVal = asLimit(body.max_completion_tokens)
+  const hasMax = maxVal !== null
+  const hasMaxCompletion = maxCompVal !== null
+  if (hasMax) {
+    const v = Math.min(maxVal, cap)
+    if (body.max_tokens !== v) { body.max_tokens = v; changed = true }
+  }
+  if (hasMaxCompletion) {
+    const v = Math.min(maxCompVal, cap)
+    if (body.max_completion_tokens !== v) { body.max_completion_tokens = v; changed = true }
+  }
   if (!hasMax && !hasMaxCompletion) { body.max_tokens = cap; changed = true }
 
   // ② 流式必须带 include_usage
@@ -621,7 +647,7 @@ async function normalizeJsonResponse(res, ctl, idleMs) {
     return errorResponse("DuMate 上游响应正文读取超时/中断", 504, CODES.upstreamTimeout, { signIn: "kept" })
   }
   let parsed
-  try { parsed = JSON.parse(text) } catch { return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers }) }
+  try { parsed = JSON.parse(text) } catch { return new Response(text, { status: res.status, statusText: res.statusText, headers: decodedHeaders(res) }) }
   const err = parsed?.error
   if (err && (err.message || err.code || err.type)) {
     const msg = String(err.message ?? err.code ?? "上游返回错误")
@@ -629,7 +655,7 @@ async function normalizeJsonResponse(res, ctl, idleMs) {
     const httpStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502
     return errorResponse(`DuMate 上游错误：${msg}`, httpStatus, CODES.upstreamError, { signIn: "kept" })
   }
-  return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
+  return new Response(text, { status: res.status, statusText: res.statusText, headers: decodedHeaders(res) })
 }
 
 export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, fetchImpl = fetch, getOutputLimit, deviceIdFor, slimBody = false } = {}) {
@@ -779,7 +805,7 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
         })
         let raced = false
         let timer
-        // header 一到就清 header ��时器；SSE 用 body 空闲看门狗，JSON 解 body 归一业务码。
+        // header 一到就清 header 超时器；SSE 用 body 空闲看门狗，JSON 解 body 归一业务码。
         const guarded = p.then(async (r) => {
           if (raced) { cancelBody(r); return r } // 迟到响应不再抽读成僵尸泵
           const ct = String(r.headers.get("content-type") ?? "").toLowerCase()
@@ -854,7 +880,7 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
         return classifyFetchError(e)
       }
     }
-    // 网关 403：登录失效文案原样上报；否则视为上游 WAF 瞬态拦截，等 3 秒���试一次。
+    // 网关 403：登录失效文案原样上报；否则视为上游 WAF 瞬态拦截，等 3 秒重试一次。
     if (res.status === 403) {
       const marked = await mark403LoginBroken(res)
       if (marked.headers.get("x-magpie-sign-in") === "expired") return marked

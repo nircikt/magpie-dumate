@@ -124,10 +124,33 @@ export function cookieFingerprint(cookieHeader) {
   return createHash("sha256").update(String(cookieHeader ?? "")).digest("hex").slice(0, 16)
 }
 
-/** 把用户粘贴的 Cookie 头解析成 cookie 数组。 */
+/** 按 ";" 切 Cookie 头，但引号内的 ";" 不算分隔符。
+ *  buildCookieHeader 对含 ; = : | 空白的值加引号（官方逐字复刻），按 ";" 硬切会把
+ *  bce-user-info="a;b=c" 撕成两条：csrf 被截断成 "a"，还凭空多出一条 b=c。 */
+export function splitCookieHeader(header) {
+  const s = String(header ?? "")
+  const parts = []
+  let cur = ""
+  let quote = ""
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (quote) {
+      cur += ch
+      if (ch === quote) quote = ""
+      continue
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue }
+    if (ch === ";") { parts.push(cur); cur = ""; continue }
+    cur += ch
+  }
+  parts.push(cur)
+  return parts
+}
+
+/** 把用户粘贴的 Cookie 头解析成 cookie 数组（与 buildCookieHeader 往返对称）。 */
 export function parseCookieHeader(header) {
   const out = []
-  for (const part of String(header ?? "").split(";")) {
+  for (const part of splitCookieHeader(header)) {
     const eq = part.indexOf("=")
     if (eq <= 0) continue
     const name = part.slice(0, eq).trim()

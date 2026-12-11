@@ -1,5 +1,5 @@
 // tests/round3.test.mjs —— 0.3.12 第三轮全面自检回归
-// W1 store tmp 泄漏 / D1 addon worker 静默退出 / D2 登录 profile 清�� /
+// W1 store tmp 泄漏 / D1 addon worker 静默退出 / D2 登录 profile 清理干 /
 // B1 CDP 无超时永挂 / T3 任务提问僵尸循环 / DR1 draw 归一 /
 // SSE 重试追踪三元组再生 + 丢弃 body 取消 + 403 等待可取消 / usage 单飞共享。
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync, existsSync } from "node:fs"
@@ -48,7 +48,7 @@ test("W1 writeJson rename 全部失败返回 false 且不残留 .tmp 文件", ()
   assert.deepEqual(leftovers, [], "rename 失败后 tmp 文件必须删除，否则 ~/.cache/magpie 积垃圾")
 })
 
-// ── D1：addon worker 静默 exit(0) 不得永挂 ───────────────────���─
+// ── D1：addon worker 静默 exit(0) 不得永挂 ─────────────────────
 test("D1 deriveWithAddon：worker 无消息退出(0) 必须 reject 而不是永挂", async () => {
   const fake = join(scratch, "silent-addon.js")
   writeFileSync(fake, "process.exit(0)\n") // require 即退出，不 postMessage
@@ -192,7 +192,7 @@ test("DR1 HTTP 401 一律 session_expired；403 WAF 非 JSON 不杀账号", asyn
   )
 })
 
-test("DR1 请求头与 console-api 同���：channel/version/UA/csrf 齐全", async () => {
+test("DR1 请求头与 console-api 同源：channel/version/UA/csrf 齐全", async () => {
   let seen
   await consolePostRaw(
     async (_url, init) => { seen = new Headers(init.headers); return new Response(JSON.stringify({ code: 0, result: {} }), { status: 200 }) },

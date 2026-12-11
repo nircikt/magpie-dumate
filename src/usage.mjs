@@ -54,8 +54,14 @@ export function computeUsage(result) {
   ].filter((p) => p && typeof p === "object" && String(p.product ?? "dumate") === "dumate")
 
   const active = pools.filter((p) => p.status === "active")
-  const pooledTotal = active.reduce((s, p) => s + num(p.totalPoints), 0)
-  const pooledUsed = active.reduce((s, p) => s + num(p.usedPoints), 0)
+  // 分池回退也必须用 strictNum：num(null)===0 会把「厂商没报」当成「报了 0」，
+  // 于是 pooledTotal=0 → reported=true → usedPct=100 →「额度未知」被误报成「已用尽」，
+  // 账号被路由排到队尾。只累加 total/used 都报全的 active 池；有池没报全就不求和
+  // （少算 = 余额虚高、多算 = 虚报耗尽，两个方向都错，不如不报）。
+  const usable = active.filter((p) => strictNum(p.totalPoints) !== null && strictNum(p.usedPoints) !== null)
+  const pooledKnown = usable.length > 0 && usable.length === active.length
+  const pooledTotal = usable.reduce((s, p) => s + strictNum(p.totalPoints), 0)
+  const pooledUsed = usable.reduce((s, p) => s + strictNum(p.usedPoints), 0)
   // 上游 quota_overview 顶层给的是账号总账；分池只覆盖 active 活跃包。
   // 顶层数值有效时优先用顶层，否则退回分池求和（旧接口 / 字段缺失）。
   const topTotal = strictNum(r.totalPoints)
@@ -75,7 +81,10 @@ export function computeUsage(result) {
   // 到期预警：pointsExpireDate 优先、expireDate 兜底；null=永不过期
   let earliest = null
   for (const p of active) {
-    const left = Math.max(0, num(p.totalPoints) - num(p.usedPoints))
+    const pt = strictNum(p.totalPoints)
+    const pu = strictNum(p.usedPoints)
+    if (pt === null || pu === null) continue // 没报全就算不出剩余，不猜
+    const left = Math.max(0, pt - pu)
     if (left <= 0) continue
     const raw = p.pointsExpireDate ?? p.expireDate
     const iso = toIso(raw)
@@ -85,7 +94,7 @@ export function computeUsage(result) {
     if (!earliest || ms < earliest.ms) earliest = { ms, iso, runsOut: left }
   }
 
-  const reported = authoritative || active.length > 0
+  const reported = authoritative || pooledKnown
   const usedPct = total > 0 ? Math.min(100, Math.round((used / total) * 10000) / 100) : 100
   const windows = [reported ? {
     name: "积分余额",

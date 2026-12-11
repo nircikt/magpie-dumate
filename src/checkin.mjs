@@ -83,11 +83,15 @@ export function createCheckin(deps) {
         try {
           const deviceId = (await deps.deviceIdFor(creds)) || deps.deviceId || ""
           const r = await drawLoop({ api, fetchImpl: deps.fetchImpl ?? fetch, creds, deviceId })
+          // drawLoop 出错时 draws/notes 仍带着「已经抽成功」的结果（部分成功）。
+          // 只看 r.error 就报「抽奖失败」会把已抽次数和中奖文案整条吞掉 —— 尤其实物奖
+          // 「需在 DuMate 客户端填联系方式领取」的提示，用户不知道要去领，奖品过期作废。
+          const prizes = r.notes.filter(Boolean).join("；")
+          const won = r.draws > 0 ? `抽奖×${r.draws}${prizes ? `（${prizes}）` : ""}` : ""
           if (r.error) {
-            parts.push("抽奖失败")
-          } else if (r.draws > 0) {
-            const prizes = r.notes.filter(Boolean).join("；") || "未中奖"
-            parts.push(`抽奖×${r.draws}（${prizes}）`)
+            parts.push(won ? `${won}，后续抽奖失败：${r.error}` : "抽奖失败")
+          } else if (won) {
+            parts.push(won)
           }
         } catch {}
       }

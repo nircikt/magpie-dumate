@@ -208,7 +208,7 @@ test("refresh：user/info 返回另一个 bceAccountId 时不续期，避免串�
   assert.equal(fresh, undefined)
 })
 
-test("refresh：user/info 5xx 保留旧态，不��� expired", async () => {
+test("refresh：user/info 5xx 保留旧态，不标 expired", async () => {
   const plugin = await DumateAuthPlugin({ dumate: { deviceIdFor: async () => DEVICE_ID } }, {})
   const auth = authOf("browser")
   const fresh = await withFetch(
