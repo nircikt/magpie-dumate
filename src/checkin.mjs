@@ -27,7 +27,11 @@ export function createCheckin(deps) {
     if (!creds.cookieHeader) return { outcome: "ineligible", message: "未登录" }
 
     const parts = []
-    let outcome = "claimed"
+    // 任一奖励步骤失败必须上报 failed：宿主只在 failed 时当天重试。
+    // 原来 outcome 恒为 claimed，签到/任务/抽奖失败被当成「今天已领完」，
+    // 那天的签到积分与免费抽奖就永久丢了。重试是安全的：已签到走 claimedToday
+    // 幂等分支、任务走 done 列表、抽奖走 remaining=0，都不会重复领。
+    let failed = false
     try {
       const api = deps.consoleApiFor(creds)
 
@@ -55,6 +59,7 @@ export function createCheckin(deps) {
           return { outcome: "failed", message: `登录已失效：${e?.message ?? e}` }
         }
         parts.push("签到失败")
+        failed = true
       }
 
       // ③ 成长计划任务（默认开；QUERY_INPUT 代答消耗积分，奖励净正收益）
@@ -74,8 +79,11 @@ export function createCheckin(deps) {
             if (r.rewardDraws > 0) rewards.push(`+${r.rewardDraws} 抽奖次数`)
             parts.push(`任务×${r.completed}${rewards.length ? `（${rewards.join("、")}）` : ""}`)
           }
-          if (r.listFailed) parts.push("任务列表读取失败")
-        } catch {}
+          if (r.listFailed) { parts.push("任务列表读取失败"); failed = true }
+        } catch (e) {
+          parts.push(`任务失败：${e?.message ?? e}`)
+          failed = true
+        }
       }
 
       // ④ 抽奖（默认开；任务奖励的抽奖次数也会被抽掉）
@@ -90,10 +98,14 @@ export function createCheckin(deps) {
           const won = r.draws > 0 ? `抽奖×${r.draws}${prizes ? `（${prizes}）` : ""}` : ""
           if (r.error) {
             parts.push(won ? `${won}，后续抽奖失败：${r.error}` : "抽奖失败")
+            failed = true
           } else if (won) {
             parts.push(won)
           }
-        } catch {}
+        } catch (e) {
+          parts.push(`抽奖失败：${e?.message ?? e}`)
+          failed = true
+        }
       }
     } catch (e) {
       if (e?.signIn === "expired") {
@@ -102,6 +114,6 @@ export function createCheckin(deps) {
       return { outcome: "failed", message: `签到失败：${e?.message ?? e}` }
     }
 
-    return { outcome, message: parts.join("；") }
+    return { outcome: failed ? "failed" : "claimed", message: parts.join("；") }
   }
 }
