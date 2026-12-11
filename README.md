@@ -7,6 +7,29 @@
 - **provider id**：`dumate`（agent 里用 `dumate/<model>` 选模型）
 - **许可**：MIT
 
+## 0.3.21 补审最大盲区（第十三轮）
+
+上一轮宣称「13 类全修」时，全仓最大的文件 `src/chat.mjs`（922 行，真实聊天走的路径）根本没进审计范围。本轮实测覆盖率暴露了这个盲区：**全仓行覆盖 72.47%、分支覆盖 56.82%**，其中 chat.mjs 分支覆盖仅 **28.10%**、cli.mjs **24.07%**、index.mjs **39.39%**。本轮专审 chat.mjs 与 schema 链路，确认 9 类缺陷、排除 22 项候选。
+
+**请求挂死与连接泄漏**
+- **带远程图片的聊天请求永久挂死**：`inlineRemoteImage` 的 15s 看门狗只 race fetch 本体，body 读取循环无任何超时。图片服务器回了头之后 body 挂住，就永远停在 `reader.read()`；而 `rewriteChatBody` 在闸门前 await 它，UPSTREAM_TIMEOUT 覆盖不到这段 → 整条请求无限挂起、promise 僵尸。宿主 fetchImpl 会吞 AbortSignal（代码自述实测），`ctl.abort()` 救不了。现看门狗覆盖整个下载并直接 cancel 正在读的 reader。
+- **图片超时后迟到的响应不 cancel**：主路 `send()` 早有 `raced → cancelBody` 处理，图片路径漏了，每次超时留一条未读未取消的连接等 GC，反复发图即 socket 泄漏。现同款处理。
+
+**流式正确性**
+- **活跃流被空闲看门狗腰斩**：只有含 `data:` 的分片才续期，同一个长事件的后续分片不续期。慢链路大 delta / 大 tool_call arguments 时，数据每 50ms 在到达却被判「无正文」，流被 cancel。现任何非 keepalive 字节都续期，用跨分片��状态机识别注释行（`": keep"` + `"alive\n\n"` 劈开也不误判），纯 keepalive 仍正确超时。
+- **错误帧拼进半行 JSON**：注入超时错误帧时不管当前是否停在半行，客户端收到的是损坏的 SSE 行，JSON 解析必炸，用户看到断裂回答而���干净超时。现先补 `\n\n` 结束半行。顺带修正亚秒空闲报「0 秒」。
+
+**错误映射一致性**
+- **重试路死模型裸 400 透传**：401 换 token / 403 WAF 重试后撞上 BG-*/minimax-m4 等死模型时，首路映射 404 model_unavailable，重试路绕过映射直接回 400 → 宿主不搁置该模型，下次继续撞。现两路共用同一映射函数。
+- **200 JSON 信封 429 丢 Retry-After**：信封重建不带原响应的 retry-after，宿主与闸门都不知该等多久，违反本仓库「429 必透传」契约。现经 extraHeaders 透传。
+
+**工具参数可满足性（schema-fix，真实链路 loader→createChatFetch→fixChatBody→fixTool）**
+- **数字 enum/const 被塞 type:"string"**：`{enum:[1,2]}`、`{const:7}` 修后永远满足不了，模型再也产不出合法参数。现按取值推断类型，混合取值不设 type。
+- **指向 def 子路径的 $ref 被降级**：`#/$defs/Box/properties/count` 整串当 def 名，解不开 → 参数降级成 string，类型静默改变。现逐段解析 JSON Pointer，切段后逐段解转义。
+- **$ref 同层 siblings 漏递归**：只 walk target，兄弟子树里的 $ref 原样留下，而 $defs 随后被删 → 悬空引用，网关 400。现合并前递归处理 siblings。
+- **顶层 union 提升分支 required 废掉其它分支**：`anyOf:[{a必填},{b必填}]` 把 a 提到根层后，选 b 分支的合法载荷 `{b:1}` 在根层就被判缺 a。现 required 留在分支内（只有 allOf 可合并），properties 合并所有分支以免严格根砍掉一半联合。
+
+验证：新增 15 条行为回归测试（round12 补 6 条 schema、round13 新增 9 条 chat），对 0.3.20 原源码实测 13 红，修复后全绿；全量 **236/236**。图片看门狗超时改为可用 `MAGPIE_DUMATE_IMAGE_TIMEOUT_MS` 覆盖（与既有 BODY_IDLE_MS 同款），使挂死类回归可在秒级验证。
 ## 0.3.20 全面自检修复（第十二轮）
 
 三路并行审计（传输/凭据层、登录/请求体层、装配/CLI 层）加本机分区，共确认 13 类缺陷、排除 42 项候选。新增 28 条行为回归测试，对 0.3.19 原源码实测 20 红。

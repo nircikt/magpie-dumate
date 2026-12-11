@@ -51,6 +51,14 @@ export function fixJsonSchema(schema, depth = 0) {
     else if (combo) {
       // 组合键自身就是约束；不再添加 type（包括 nullable 联合，不能在外层排除 null）。
       delete out.type
+    } else if (out.enum !== undefined || out.const !== undefined) {
+      // enum/const 自带取值约束。{enum:[1,2]} 被塞 type:"string" 后永远满足不了，
+      // 模型再也产不出合法参数。按取值推断；类型不一致就不设 type。
+      const vals = Array.isArray(out.enum) ? out.enum : [out.const]
+      const kinds = [...new Set(vals.map((v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v)))]
+        .filter((k) => ["string", "number", "boolean", "object", "array"].includes(k))
+      if (kinds.length === 1) out.type = kinds[0]
+      else delete out.type
     } else out.type = "string"
   }
 
@@ -116,25 +124,32 @@ export function inlineLocalRefs(schema) {
     if (typeof ref !== "string") return undefined
     const m = ref.match(/^#\/(?:\$defs|definitions)\/(.+)$/)
     if (!m) return undefined
-    // JSON Pointer 转义：~1 = "/"，~0 = "~"（顺序不能反）。不解就找不到名字含 / 或 ~ 的 def，
-    // 参数被降级成 {} → 再被兜底成 string，工具静默废掉。
-    const key = m[1].replace(/~1/g, "/").replace(/~0/g, "~")
-    // 只认自有属性：defs["__proto__"] / ["constructor"] / ["toString"] 会命中
-    // Object.prototype 上的东西，被当成合法 target 内联进 schema。
-    return Object.hasOwn(defs, key) ? defs[key] : undefined
+    // 指针可能指向 def 的子路径（#/$defs/Box/properties/count）。整串当 def 名会解不开，
+    // 参数被降级成 {} 再兜底成 string，工具静默废掉。按 "/" 切段后逐段走。
+    // 转义 ~1 = "/"、~0 = "~"（顺序不能反），必须在切段之后逐段解，否则名字含 / 的 def 会切错。
+    const segs = m[1].split("/").map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"))
+    let cur = defs
+    for (const seg of segs) {
+      // 只认自有属性：defs["__proto__"] / ["constructor"] 会命中 Object.prototype。
+      if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, seg)) return undefined
+      cur = cur[seg]
+    }
+    return cur
   }
   const walk = (node, seen) => {
     if (!node || typeof node !== "object") return node
     if (Array.isArray(node)) return node.map((n) => walk(n, seen))
     if (typeof node.$ref === "string") {
-      if (seen.has(node.$ref)) { const { $ref, ...rest } = node; return rest } // 环：去掉 ref
+      const { $ref, ...rest } = node
+      // siblings 也要递归：只 walk target 会把兄弟节点里的 $ref 原样留下，
+      // 而 fixJsonSchema 随后删掉 $defs → 悬空引用，网关 400。
+      const walkedRest = walk(rest, seen)
+      if (seen.has(node.$ref)) return walkedRest // 环：去掉 ref
       const target = resolve(node.$ref)
       if (target && typeof target === "object") {
-        const { $ref, ...rest } = node
-        return { ...walk(target, new Set([...seen, node.$ref])), ...rest }
+        return { ...walk(target, new Set([...seen, node.$ref])), ...walkedRest }
       }
-      const { $ref, ...rest } = node // 解不开：删 ref 降级
-      return rest
+      return walkedRest // 解不开：删 ref 降级
     }
     const out = {}
     for (const [k, v] of Object.entries(node)) setOwn(out, k, walk(v, seen))
@@ -174,14 +189,24 @@ export function fixTool(tool) {
   // 取第一个带 properties 的分支提上来保住参数定义，组合键本身保留。
   if (!Object.keys(fixed.properties).length) {
     for (const key of ["anyOf", "oneOf", "allOf"]) {
-      const branches = Array.isArray(fixed[key]) ? fixed[key] : []
-      const donor = branches.find((b) => b && typeof b === "object" && !Array.isArray(b)
-        && b.properties && typeof b.properties === "object" && Object.keys(b.properties).length)
-      if (donor) {
-        fixed.properties = { ...donor.properties }
-        if (!fixed.required && Array.isArray(donor.required) && donor.required.length) fixed.required = [...donor.required]
-        break
+      const branches = (Array.isArray(fixed[key]) ? fixed[key] : [])
+        .filter((b) => b && typeof b === "object" && !Array.isArray(b)
+          && b.properties && typeof b.properties === "object" && Object.keys(b.properties).length)
+      if (!branches.length) continue
+      // 并所有分支的属性：只取第一个分支时，严格根（additionalProperties:false）会把
+      // 其它分支的属性判成非法，等于砍掉一半联合。properties 本身不强制存在，合并只放宽。
+      const merged = {}
+      for (const b of branches) for (const [k, v] of Object.entries(b.properties)) setOwn(merged, k, v)
+      fixed.properties = merged
+      // required 绝不能从联合分支提到根：anyOf:[{a必填},{b必填}] 提了 a 之后，
+      // 选 b 分支的合法载荷 {b:1} 在根层就被判缺 a —— 联合被静默改成必须带 a。
+      // 只有 allOf（所有分支都要满足）才可以合并 required。
+      if (key === "allOf" && !fixed.required) {
+        const req = [...new Set(branches.flatMap((b) => (Array.isArray(b.required) ? b.required : [])))]
+          .filter((k) => typeof k === "string" && Object.hasOwn(merged, k))
+        if (req.length) fixed.required = req
       }
+      break
     }
   }
   fn.parameters = fixed

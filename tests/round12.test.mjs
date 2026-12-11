@@ -330,3 +330,92 @@ test("R12-28 CLI restore must not overwrite host auth when the backup write fail
   assert.equal(changed, false, "must abort instead of writing without a backup")
   assert.notEqual(p.status, 0, "must signal failure")
 })
+
+// ── from audit-schema: schema-fix satisfiability ────────────────────────────
+const { fixJsonSchema, inlineLocalRefs, fixTool } = await import("../src/schema-fix.mjs")
+
+// minimal JSON-Schema subset validator: type / properties / required /
+// additionalProperties / anyOf / oneOf / allOf / enum / const / items
+function satisfies(schema, v) {
+  if (!schema || typeof schema !== "object") return true
+  const t = schema.type
+  const kind = v === null ? "null" : Array.isArray(v) ? "array" : typeof v
+  if (typeof t === "string" && t !== kind && !(t === "number" && kind === "number")) return false
+  if (schema.const !== undefined && JSON.stringify(schema.const) !== JSON.stringify(v)) return false
+  if (Array.isArray(schema.enum) && !schema.enum.some((e) => JSON.stringify(e) === JSON.stringify(v))) return false
+  if (kind === "object") {
+    for (const r of schema.required ?? []) if (!Object.hasOwn(v, r)) return false
+    const props = schema.properties ?? {}
+    if (schema.additionalProperties === false) {
+      for (const k of Object.keys(v)) if (!Object.hasOwn(props, k)) return false
+    }
+    for (const [k, sub] of Object.entries(props)) if (Object.hasOwn(v, k) && !satisfies(sub, v[k])) return false
+  }
+  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((s) => satisfies(s, v))) return false
+  if (Array.isArray(schema.oneOf) && schema.oneOf.filter((s) => satisfies(s, v)).length !== 1) return false
+  if (Array.isArray(schema.allOf) && !schema.allOf.every((s) => satisfies(s, v))) return false
+  return true
+}
+const toolParams = (parameters) => fixTool({ type: "function", function: { name: "t", parameters } }).function.parameters
+
+test("R12-29 numeric enum must stay satisfiable after fixing", () => {
+  const src = { type: "object", properties: { mode: { enum: [1, 2] }, n: { const: 7 } }, required: ["mode", "n"] }
+  const payload = { mode: 1, n: 7 }
+  assert.ok(satisfies(src, payload), "control: original schema accepts the payload")
+  assert.ok(satisfies(toolParams(src), payload), "fix made a valid payload unsatisfiable")
+})
+
+test("R12-30 string enum and mixed enum must both stay correct", () => {
+  assert.ok(satisfies(toolParams({ type: "object", properties: { s: { enum: ["a", "b"] } } }), { s: "a" }))
+  const mixed = { type: "object", properties: { m: { enum: [1, "a"] } } }
+  assert.ok(satisfies(toolParams(mixed), { m: 1 }))
+  assert.ok(satisfies(toolParams(mixed), { m: "a" }))
+})
+
+test("R12-31 ref into a def sub-path must resolve", () => {
+  const src = {
+    type: "object",
+    properties: { count: { $ref: "#/$defs/Box/properties/count" } },
+    $defs: { Box: { type: "object", properties: { count: { type: "number" } } } },
+  }
+  const out = toolParams(src)
+  assert.equal(out.properties.count.type, "number", "sub-path ref degraded to string")
+})
+
+test("R12-32 ref siblings must not keep a dangling ref after defs are removed", () => {
+  const src = {
+    type: "object",
+    properties: {
+      payload: { $ref: "#/$defs/A", properties: { n: { $ref: "#/$defs/B" } } },
+    },
+    $defs: { A: { type: "object" }, B: { type: "number" } },
+  }
+  const out = toolParams(src)
+  assert.equal(JSON.stringify(out).includes("$ref"), false, "dangling $ref survived")
+  assert.equal(out.properties.payload.properties.n.type, "number")
+})
+
+test("R12-33 union branch required must not be hoisted to the root", () => {
+  const src = {
+    anyOf: [
+      { type: "object", properties: { a: { type: "string" } }, required: ["a"], additionalProperties: false },
+      { type: "object", properties: { b: { type: "number" } }, required: ["b"], additionalProperties: false },
+    ],
+  }
+  const payload = { b: 1 }
+  assert.ok(satisfies(src, payload), "control: original union accepts the b branch")
+  const out = toolParams(src)
+  assert.ok(satisfies(out, payload), "hoisting required killed the other union branch")
+  assert.ok(satisfies(out, { a: "x" }), "the a branch must still work")
+})
+
+test("R12-34 allOf may still merge required", () => {
+  const src = {
+    allOf: [
+      { type: "object", properties: { a: { type: "string" } }, required: ["a"] },
+      { type: "object", properties: { b: { type: "number" } }, required: ["b"] },
+    ],
+  }
+  const out = toolParams(src)
+  assert.deepEqual([...(out.required ?? [])].sort(), ["a", "b"])
+})

@@ -32,7 +32,10 @@ import { fixChatBody } from "./schema-fix.mjs"
 
 const CHAT_URL = new URL(`${GATEWAY_BASE}/chat/completions`)
 const IMAGE_INLINE_LIMIT = 10 * 1024 * 1024
-const IMAGE_FETCH_TIMEOUT_MS = 15_000
+const IMAGE_FETCH_TIMEOUT_MS = (() => {
+  const v = Number(process.env.MAGPIE_DUMATE_IMAGE_TIMEOUT_MS)
+  return Number.isFinite(v) && v > 0 ? v : 15_000
+})()
 
 // ── 账号级节流（2026-12-08 加，0.3.2 重做）─────────────────────────────────
 // 实测：DuMate 体验版对账号是 user_rate_limit_exceeded（HTTP 429）。
@@ -95,9 +98,27 @@ function withBodyIdleTimeout(res, idleMs) {
   let timer = null
   let done = false
   let timedOut = false
-  let tail = "" // 跨分块残留：防止 "data:" 被 TCP 劈成两半导致误判无正文
+  let tail = "" // 跨分块残留：判断超时是否停在半行上
+  let atLineStart = true
+  let inComment = false
+  /** SSE 注释行（以 ":" 开头）与纯空白不算正文；其余任何字节都算。跨分片保持行状态。 */
+  const hasPayload = (s) => {
+    let found = false
+    for (const ch of s) {
+      if (ch === "\n") { atLineStart = true; inComment = false; continue }
+      if (atLineStart) {
+        atLineStart = false
+        if (ch === ":") { inComment = true; continue }
+      }
+      if (!inComment && ch !== "\r" && ch !== " " && ch !== "\t") found = true
+    }
+    return found
+  }
   const errFrame = () => enc.encode(
-    `data: ${JSON.stringify({ error: { message: `DuMate 上游 ${Math.round(idleMs / 1000)} 秒无正文响应（多为账号限流挂起），已断开`, type: "upstream_timeout" } })}\n\n`
+    // 超时可能停在半行 data JSON 上。不先结束这一行，错误帧字节会直接拼进去，
+    // 客户端拿到的是损坏的 SSE 行（JSON 必炸），而不是一个干净的超时错误。
+    (tail && !/\n$/.test(tail) ? "\n\n" : "") +
+    `data: ${JSON.stringify({ error: { message: `DuMate 上游 ${idleMs >= 1000 ? `${Math.round(idleMs / 1000)} 秒` : `${idleMs} 毫秒`}无正文响应（多为账号限流挂起），已断开`, type: "upstream_timeout" } })}\n\n`
   )
   const arm = () => {
     if (timer) clearTimeout(timer)
@@ -128,10 +149,11 @@ function withBodyIdleTimeout(res, idleMs) {
         try { controller.close() } catch {}
         return
       }
-      const text = tail + dec.decode(chunk.value, { stream: true })
-      tail = text.slice(-6)
-      // 真实内容 = 出现 "data:" 行（SSE）；纯 keepalive/空白不续期超时。
-      if (/(^|\n)data:/.test(text)) arm()
+      const piece = dec.decode(chunk.value, { stream: true })
+      tail = (tail + piece).slice(-6)
+      // 任何非 keepalive 字节都算有正文。只认含 "data:" 的分片会把同一个长事件的后续分片判成空闲。
+      // 只看新到的字节（拿 tail 一起判会让残留正文把纯 keepalive 也续期）。
+      if (hasPayload(piece)) arm()
       controller.enqueue(chunk.value)
     },
     cancel(reason) {
@@ -431,17 +453,31 @@ const OWNED_HEADERS = [
 export async function inlineRemoteImage(url, fetchImpl = fetch) {
   const ctl = new AbortController()
   // 内部看门狗：宿主 fetchImpl 可能吞 AbortSignal，不能只靠 signal，否则进闸门前永久挂起。
+  // 看门狗必须覆盖**整个下载**（头 + body）：只 race fetch 本体的话，服务器回头后 body 挂住
+  // 就永远停在 reader.read()，而 rewriteChatBody 在闸门前 await 它 → 整条聊天请求永久挂死。
   let timer
-  const timeout = new Promise((_r, rej) => { timer = setTimeout(() => { try { ctl.abort() } catch {}; rej(new Error("image timeout")) }, IMAGE_FETCH_TIMEOUT_MS) })
-  try {
-    const res = await Promise.race([
-      fetchImpl(url, {
-        headers: { "User-Agent": DUMATE_UA },
-        redirect: "follow",
-        signal: ctl.signal,
-      }),
-      timeout,
-    ])
+  let timedOut = false
+  let liveReader = null
+  const timeout = new Promise((_r, rej) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      try { ctl.abort() } catch {}
+      // fetch 早已落定时 abort 救不了，必须直接取消正在读的 reader。
+      try { liveReader?.cancel()?.catch?.(() => {}) } catch {}
+      rej(new Error("image timeout"))
+    }, IMAGE_FETCH_TIMEOUT_MS)
+  })
+  const fetching = fetchImpl(url, {
+    headers: { "User-Agent": DUMATE_UA },
+    redirect: "follow",
+    signal: ctl.signal,
+  })
+  // 超时先落定后，迟到的响应必须 cancel body，否则连接挂着等 GC，反复超时即 socket 泄漏
+  // （send() 的 raced 分支早有同款处理，图片路径漏了）。
+  fetching.then((r) => { if (timedOut) cancelBody(r) }, () => {})
+  const download = async () => {
+    const res = await fetching
+    if (timedOut) { cancelBody(res); return null }
     if (!res.ok) { cancelBody(res); return null }
     const mime = String(res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase()
     if (!mime.startsWith("image/")) { cancelBody(res); return null }
@@ -449,6 +485,7 @@ export async function inlineRemoteImage(url, fetchImpl = fetch) {
     if (declared > IMAGE_INLINE_LIMIT) { cancelBody(res); return null }
     // 流式累计读取，超 10MiB 立即 abort，避免 content-length 谎报时缓冲数百 MB。
     const reader = res.body?.getReader?.()
+    liveReader = reader ?? null
     if (!reader) {
       const buf = Buffer.from(await res.arrayBuffer())
       if (!buf.length || buf.length > IMAGE_INLINE_LIMIT) return null
@@ -466,6 +503,9 @@ export async function inlineRemoteImage(url, fetchImpl = fetch) {
     if (!total) return null
     const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)))
     return `data:${mime};base64,${buf.toString("base64")}`
+  }
+  try {
+    return await Promise.race([download(), timeout])
   } catch {
     return null
   } finally {
@@ -653,7 +693,12 @@ async function normalizeJsonResponse(res, ctl, idleMs) {
     const msg = String(err.message ?? err.code ?? "上游返回错误")
     const status = Number(err.status ?? err.code)
     const httpStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502
-    return errorResponse(`DuMate 上游错误：${msg}`, httpStatus, CODES.upstreamError, { signIn: "kept" })
+    const retryAfter = res.headers.get("retry-after")
+    return errorResponse(`DuMate 上游错误：${msg}`, httpStatus, CODES.upstreamError, {
+      signIn: "kept",
+      // 信封重建会丢掉原响应的 Retry-After，宿主与闸门都不知该等多久（契约：429 必透传）。
+      ...(retryAfter ? { extraHeaders: { "retry-after": retryAfter } } : {}),
+    })
   }
   return new Response(text, { status: res.status, statusText: res.statusText, headers: decodedHeaders(res) })
 }
@@ -845,11 +890,30 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
       }
       return errorResponse(`DuMate 网关网络错误：${msg}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
     }
+    // 死模型 400 → 模型级 404 的映射，首路与重试路必须共用（O1 同语义）。
+    const mapDeadModel400 = async (r) => {
+      if (r.status !== 400) return null
+      const text = await errorBodyText(r.clone())
+      if (text && /required headers invalid/i.test(text)) {
+        cancelBody(r)
+        return errorResponse(
+          "DuMate：该模型在当前客户端不可用（网关拒绝 required headers）。请改用 deepseek/qwen/kimi/glm/doubao 等主力模型。",
+          404,
+          CODES.modelUnavailable,
+          { signIn: "kept" },
+        )
+      }
+      return null
+    }
     // 重试结果与首路共用同一套 429/403 后处理，避免重试撞 429 原样直透触发重试风暴。
     const finalizeRetry = async (retried) => {
       if (retried.status === 429) return normalize429(retried)
       if (retried.status === 401) return withSignIn(retried, "expired")
       if (retried.status === 403) return mark403LoginBroken(retried)
+      // 401 换 token / 403 WAF 重试后撞上死模型，同样要映射 404，否则裸 400 透传，
+      // 宿主不搁置该模型，下次继续撞（首路同输入是 404）。
+      const mapped = await mapDeadModel400(retried)
+      if (mapped) return mapped
       return retried
     }
 
@@ -903,17 +967,9 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     // 这些 id 在 /models 里存在，但 OpenAI 兼容聊天路径被网关拒（官方客户端走专有协议）。
     // 映射成模型级 404（只搁置该模型、不杀账号），给用户可读原因，而不是裸 400。
     // clone 后带上限读：挂住超时则跳过映射，原 body 不消费、原样透传。
-    if (res.status === 400) {
-      const text = await errorBodyText(res.clone())
-      if (text && /required headers invalid/i.test(text)) {
-        cancelBody(res)
-        return errorResponse(
-          "DuMate：该模型在当前客户端不可用（网关拒绝 required headers）。请改用 deepseek/qwen/kimi/glm/doubao 等主力模型。",
-          404,
-          CODES.modelUnavailable,
-          { signIn: "kept" },
-        )
-      }
+    {
+      const mapped = await mapDeadModel400(res)
+      if (mapped) return mapped
     }
     return res
   }
