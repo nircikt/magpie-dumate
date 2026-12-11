@@ -89,9 +89,15 @@ export async function consolePostRaw(fetchImpl, creds, deviceId, path, body, ext
     e.signIn = e.code === "session_expired" ? "expired" : "kept"
     throw e
   }
-  // 与 console-api 同一套成功码归一：0/200/"0"/success:true/无 code 有 result。
-  const c = Number(j.code)
-  const okCode = c === 0 || c === 200 || j.success === true || (j.code === undefined && j.result !== undefined)
+  // 与 console-api 同一套成功码归一：0/200/"0"/success:true/无可用 code 有 result。
+  // 但 Number(null)/Number("")/Number(false)/Number([]) 全是 0 —— 直接 Number(j.code)
+  // 会把 {code:null,message:"系统繁忙"} 当成功，drawLoop 把被拒的抽奖计成已抽（假抽奖）。
+  const rawCode = j.code
+  const codePresent = typeof rawCode === "number"
+    ? Number.isFinite(rawCode)
+    : typeof rawCode === "string" && rawCode.trim() !== "" && Number.isFinite(Number(rawCode))
+  const c = codePresent ? Number(rawCode) : NaN
+  const okCode = c === 0 || c === 200 || j.success === true || (!codePresent && j.result !== undefined)
   if (okCode && j.success !== false) return j.result
   const e = new Error(String(j.message || `上游业务错误 code ${j.code}`))
   e.status = res.status >= 400 ? res.status : 502

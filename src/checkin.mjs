@@ -21,8 +21,11 @@ export function createCheckin(deps) {
     let auth
     try {
       auth = await getAuth()
-    } catch {
-      return { outcome: "ineligible", message: "读取登录态失败" }
+    } catch (e) {
+      // 读登录态失败是抖动（桌面 auth.json EIO 之类），不是账号门槛。
+      // 报 ineligible 会让宿主当天不再重试，那天的签到/任务/抽奖永久丢。
+      // ineligible 只留给下面「未登录」这类真门槛。
+      return { outcome: "failed", message: `读取登录态失败：${e?.message ?? e}` }
     }
     const creds = deps.credsOf(auth)
     if (!creds.cookieHeader) return { outcome: "ineligible", message: "未登录" }
@@ -83,6 +86,12 @@ export function createCheckin(deps) {
           if (r.listFailed) {
             parts.push("任务列表读取失败")
             if (!r.listPermanent) failed = true
+          }
+          // 单个任务 complete 失败也是奖励丢了，必须上报 failed 让宿主当天重试
+          // （原来只看 completed/listFailed，部分失败被报成 claimed）。
+          if (r.failed > 0) {
+            parts.push(`任务×${r.failed} 失败`)
+            failed = true
           }
         } catch (e) {
           parts.push(`任务失败：${e?.message ?? e}`)

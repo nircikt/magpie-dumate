@@ -88,6 +88,18 @@ function num(value) {
   return Number.isFinite(n) ? n : 0
 }
 
+/** 奖励数值严格归一：Number(true)===1、Number([])===0、Number("  ")===0 都会编造奖励。
+ *  上游回 {reward_points:true} 时汇总会报「+1 积分」并直接展示给用户（契约 O5）。
+ *  与 usage.mjs strictNum / newuser.mjs 同口径；宽松 num 只用于排序等非上报场景。 */
+function strictNum(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : 0
+  }
+  return 0
+}
+
 function stateFile(uid) {
   const safe = String(uid ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "anonymous"
   return join(homedir(), ".cache", "magpie", `dumate-tasks-${safe}.json`)
@@ -235,8 +247,8 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
       seen.add(taskId)
       state.done.push(taskId)
       summary.completed += 1
-      summary.rewardPoints += num(result?.reward_points)
-      summary.rewardDraws += num(result?.reward_count)
+      summary.rewardPoints += strictNum(result?.reward_points)
+      summary.rewardDraws += strictNum(result?.reward_count)
     } catch (e) {
 // Round 9 regression and compatibility guard.
       // 全仓从未被任何代码赋值 → 恒 undefined 的死分支，退额度只剩英文正则兜底；

@@ -466,18 +466,21 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
         }
         if (csrf && csrf !== meta.csrftoken) metaNext.csrftoken = csrf
         if (JSON.stringify(metaNext) !== JSON.stringify(meta)) fresh.metadata = metaNext
-        if (header !== creds.cookieHeader) {
-          syncBackup({
-            uid: oldUid || nextUid,
-            cookieHeader: header,
-            csrftoken: metaNext.csrftoken || csrf,
-            bceAccountId: metaNext.bceAccountId || oldUid || nextUid,
-            displayName: metaNext.displayName || "",
-            source: meta.source || "browser",
-            profileId: metaNext.profileId || "",
-            expires: fresh.expires,
-          })
-        }
+        // 每次成功续期都要同步自持备份，不能绑死在「Cookie 头轮换」上：
+        // Cookie 长期稳定时 fresh.expires 每次滚动续期，备份的 expires 却冻结在
+        // 登录时刻+7d。宿主丢凭据后 CLI restore 用 `expires || now+7d`，备份里
+        // 已过期的 expires 是 truthy → 原样写回一条立即过期的记录，救不活账号。
+        // desktop 分支每次续期都同步备份，这里必须同语义（O1）。
+        syncBackup({
+          uid: oldUid || nextUid,
+          cookieHeader: header,
+          csrftoken: metaNext.csrftoken || csrf,
+          bceAccountId: metaNext.bceAccountId || oldUid || nextUid,
+          displayName: metaNext.displayName || "",
+          source: meta.source || "browser",
+          profileId: metaNext.profileId || "",
+          expires: fresh.expires,
+        })
         return fresh
       },
 

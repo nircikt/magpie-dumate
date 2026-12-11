@@ -35,9 +35,13 @@ export function fixJsonSchema(schema, depth = 0) {
   // type：数组 → 取第一个非 null 的具体类型。
   // 注意 {"type":"null"} 必须原样保留：它是 anyOf:[T,null] 里合法的「可为空」分支，
   // 改成 object 会把联合语义改掉。
+  // type:["null"]（等价 {"type":"null"}）同理：找不到非 null 具体类型时，
+  // 含 "null" 就保留 "null"，兜底 "object" 会让唯一合法载荷 null 永远不满足 schema。
   if (Array.isArray(out.type)) {
     const first = out.type.find((t) => typeof t === "string" && t !== "null")
-    out.type = typeof first === "string" ? first : "object"
+    if (typeof first === "string") out.type = first
+    else if (out.type.includes("null")) out.type = "null"
+    else out.type = "object"
   }
   if (typeof out.type !== "string" || !out.type) {
     // 有 properties/required 就一定是 object；有 items 是 array；

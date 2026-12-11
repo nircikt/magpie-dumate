@@ -7,7 +7,40 @@
 - **provider id**：`dumate`（agent 里用 `dumate/<model>` 选模型）
 - **许可**：MIT
 
-## 0.3.21 补审最大盲区（第十三轮）
+## 0.3.22 覆盖率驱动补审（第十四轮）——14 类缺陷，行覆盖 79.20% → 98.80%
+
+上一轮靠人肉挑文件，漏掉了最大盲区。本轮改成**覆盖率驱动**：先测出哪些行从未被任何测试执行过，再按精确行号分五路逐个驱动，让没跑过的分支自己暴露问题。
+
+**先纠正一个测量错误。** `node --test --experimental-test-coverage` 的聚合表**不跨进程求并集**：同一份代码，单跑 round13 得 chat.mjs 76.38%、单跑 throttle 得 73.62%，全量聚合却报 55.11%——比任何单跑都低。上一轮据此宣称的「42% 分支未执行」是错的。本轮新增 `scripts/coverage-map.mjs`，直接读 `NODE_V8_COVERAGE` 的每进程原始 JSON 求并集（每进程先各自涂完再按位 OR，否则后一个进程的 count:0 会把前一个的命中清零）。真实起点是 **79.20%**，不是 71.51%。
+
+### 进程冻结与跨进程互斥（chat 闸门）
+- **同步死循环冻结整个进程**：锁路径被目录占据时，`openSync wx`→EEXIST → `lockIsStale`→true → `unlinkSync`→EPERM 被吞 → `continue`。该分支无 await、无 sleep、无次数上限，tight 同步循环彻底饿死事件循环，进程内所有请求与定时器停摆。现识别目录占位直接退回进程内闸门，stale 删不掉时退避并计次。
+- **瞬态读错误删掉活锁**：mtime 新鲜 + PID 活着的锁，仅因 `readFileSync` 撞 EPERM/EACCES/EBUSY（AV 扫描、ACL）就落进 `catch → return true`，活锁被 unlink，请求立即发出——跨进程互斥被一次读抖动破坏，并发 burst 重现 429 风暴。现瞬态失败保守判活，只有 ENOENT 才按可抢处理。
+- **退避只升不降**：连续 3 次成功刚把 interval 减半，`persistGate` 的 else-if 又用 `reserveStart` 写入的旧 interval 覆盖回去，账号被长期困在 429 退避里，「连续 3 次成功回落」形同失效。现只在共享态 `updatedAt` 更新时才采纳更大 interval。
+
+### 每日奖励（签到 / 任务 / 抽奖）
+- **读登录态抖动被当成账号门槛**：`getAuth()` 抛错（桌面 auth.json EIO 之类）返回 `ineligible`，而宿主只在 `failed` 时当天重试 → 那天的签到、任务、抽奖永久丢。同仓 usage 对同一场景按抖动处理，口径自相矛盾。现改报 `failed`，`ineligible` 只留给「未登录」这类真门槛。
+- **任务部分失败被报成 claimed**：只看 `completed`/`listFailed`，忽略 `r.failed`。单个 complete 撞 500 抖动时宿主不重试，当天任务奖励丢——直接违反本文件自述契约。现 `r.failed > 0` 即上报 failed 并附「任务×N 失败」。
+- **假抽奖**：`Number(j.code)` 让 `{code:null,message:"系统繁忙"}` 命中 `Number(null)===0` 的成功码，drawLoop 把被拒的抽奖计成已抽（draws++、本地 remaining--），错误被吞。现与 console-api 同一套严格 codePresent 判定。
+- **编造积分**：`{reward_points:true}` 经 `Number(true)===1` 汇总成「+1 积分」并直接展示给用户。奖励累计改用 strictNum（拒布尔/对象/空白串），与 usage/newuser 同口径。
+
+### 额度（usage）
+- **「报了 0」被当成「没报」**：`authoritative` 要求 `topTotal > 0`，于是总账明确 0/0（无 active 包、已耗尽）的账号被报「额度未知」；而分池路径对 0/0 如实报告——同语义两条路径不一致，路由无法识别其已耗尽。现改 `>= 0`。
+- **跨账号互串额度**：空 uid 账号的缓存键取 cookie 头前 24 字符，同机浏览器两账号共享 BAIDUID → 前缀必然相同 → 账号 B 在 60s 内拿到 A 的 used/total，对 B 即编造。auth-store/CLI 早已用完整 cookieFingerprint 区分，这里同口径。
+
+### 登录与自愈
+- **browser/manual 续期不同步自持备份**：Cookie 长期稳定时每次 refresh 都滚动续期 `expires`，备份的 expires 却冻结在登录时刻+7d（只在 Cookie 头轮换时才 syncBackup）。宿主丢凭据后 `restore` 用 `expires || now+7d`，备份里已过期的 expires 是 truthy → 原样写回一条立即过期的记录，救不活账号。desktop 分支每次都同步，这里补齐同语义。
+- **关掉登录窗口后死等满超时**：等待循环从不检查子进程存活，用户关窗后宿主 callback 挂满默认 5 分钟，最后报误导性的「登录超时：没有拿到 bce-sessionid」。现注入 `isAlive`，窗口一关立刻报「浏览器窗口已关闭，登录中止」。
+- **一次性 profile 静默泄漏**：`rmSync` 退避梯 sleep 在失败之后且用本次 ms，实际重试落在 0/0/200/700ms，注释想要的第 4 次（~1000ms）从未发生；Windows 文件锁常在 kill 后 ~1s 才释放，于是「导入成功」但 profile 泄漏在 %TEMP%，末次失败还空睡 1s 且不报错。现先睡再试，四次都失败时 warn 上报。
+
+### 连接泄漏与 schema
+- **401 刷新 token 失败回 503 前未 cancel 原 body**：重试路早有 cancel，这条早退路漏了，上游 socket 挂着等 GC，反复即泄漏。
+- **`type:["null"]` 被改成 object**：它等价 `{"type":"null"}`，是联合里合法的可为空分支；改成 object 后唯一合法载荷 `null` 永远不满足 schema，模型再也产不出合法参数。现找不到非 null 具体类型时保留 `"null"`。
+
+### 验证
+- 新增 **204 条覆盖率驱动测试**（biz 30 / browser 32 / chat 46 / sys 45 / wiring 51），对 shipped 0.3.21 原源码实测 **17 红**，修复后全绿；全量 **440/440**。
+- 真实并集行覆盖 **79.20% → 98.80%**（3950/3998）。剩余 48 行全部为死代码或需真实故障注入的防御兜底，已逐行分类记录。
+- 修正了一条**错误的存量测试期望**：原「共享更旧但更大 → 取大」正是退避只升不降的成因，已改钉为「更旧不得覆盖本地回落」并写明理由。## 0.3.21 补审最大盲区（第十三轮）
 
 上一轮宣称「13 类全修」时，全仓最大的文件 `src/chat.mjs`（922 行，真实聊天走的路径）根本没进审计范围。本轮实测覆盖率暴露了这个盲区：**全仓行覆盖 72.47%、分支覆盖 56.82%**，其中 chat.mjs 分支覆盖仅 **28.10%**、cli.mjs **24.07%**、index.mjs **39.39%**。本轮专审 chat.mjs 与 schema 链路，确认 9 类缺陷、排除 22 项候选。
 
@@ -16,8 +49,8 @@
 - **图片超时后迟到的响应不 cancel**：主路 `send()` 早有 `raced → cancelBody` 处理，图片路径漏了，每次超时留一条未读未取消的连接等 GC，反复发图即 socket 泄漏。现同款处理。
 
 **流式正确性**
-- **活跃流被空闲看门狗腰斩**：只有含 `data:` 的分片才续期，同一个长事件的后续分片不续期。慢链路大 delta / 大 tool_call arguments 时，数据每 50ms 在到达却被判「无正文」，流被 cancel。现任何非 keepalive 字节都续期，用跨分片��状态机识别注释行（`": keep"` + `"alive\n\n"` 劈开也不误判），纯 keepalive 仍正确超时。
-- **错误帧拼进半行 JSON**：注入超时错误帧时不管当前是否停在半行，客户端收到的是损坏的 SSE 行，JSON 解析必炸，用户看到断裂回答而���干净超时。现先补 `\n\n` 结束半行。顺带修正亚秒空闲报「0 秒」。
+- **活跃流被空闲看门狗腰斩**：只有含 `data:` 的分片才续期，同一个长事件的后续分片不续期。慢链路大 delta / 大 tool_call arguments 时，数据每 50ms 在到达却被判「无正文」，流被 cancel。现任何非 keepalive 字节都续期，用跨分片行状态机识别注释行（`": keep"` + `"alive\n\n"` 劈开也不误判），纯 keepalive 仍正确超时。
+- **错误帧拼进半行 JSON**：注入超时错误帧时不管当前是否停在半行，客户端收到的是损坏的 SSE 行，JSON 解析必炸，用户看到断裂回答而非干净超时。现先补 `\n\n` 结束半行。顺带修正亚秒空闲报「0 秒」。
 
 **错误映射一致性**
 - **重试路死模型裸 400 透传**：401 换 token / 403 WAF 重试后撞上 BG-*/minimax-m4 等死模型时，首路映射 404 model_unavailable，重试路绕过映射直接回 400 → 宿主不搁置该模型，下次继续撞。现两路共用同一映射函数。
@@ -38,7 +71,7 @@
 - **桌面导入账号每 12 小时掉线**：desktop 源 refresh 在 Cookie 未轮换时返回 undefined，expires 不顺延，宿主按 TTL 判死账号——尽管会话仍有效。browser/manual 分支对同款情形是显式续期的，desktop 漏了。现同语义续期并同步备份。
 - **系统默认浏览器被漏掉**：`exeFromCommand` 对未加引号的 `C:\Program Files\...` 按空白切，路径截成 `C:\Program`，exists 必失败。现从串首非贪婪匹配到 `.exe`，空格留在路径里。
 - **REG_EXPAND_SZ 被当成「浏览器没装」**：两处注册表读取只认 REG_SZ，`%ProgramFiles%\...` 形式返回空串。现两型都认并展开 `%VAR%`。
-- **含引号的 Cookie 值被截断或清空**：build 侧贪婪剥引号会削掉值内容里的孤立引号（`say "hi"` 少一字符、单个 `"` 直接变空串），再用 `"` 包裹含 `"` 的值产出畸形头。现只剥成对且长度≥2 的外层引号，并选值里没出现的引号字符包裹；build/parse/extractCsrfToken 三处同口径。28 值往返穷举从 7 例不一致降到 3 例（余 3 例是官方客���端刻意的外层引号归一，已锁成显式契约）。
+- **含引号的 Cookie 值被截断或清空**：build 侧贪婪剥引号会削掉值内容里的孤立引号（`say "hi"` 少一字符、单个 `"` 直接变空串），再用 `"` 包裹含 `"` 的值产出畸形头。现只剥成对且长度≥2 的外层引号，并选值里没出现的引号字符包裹；build/parse/extractCsrfToken 三处同口径。28 值往返穷举从 7 例不一致降到 3 例（余 3 例是官方客户端刻意的外层引号归一，已锁成显式契约）。
 
 **数据正确性**
 - **错误信封被当成功吞掉**：`Number(body.code)` 对 null/""/[]/false/空白串全是 0，`{code:null,message:"系统繁忙"}` 被判成功——登录校验空 result 也算通过、签到假成功、额度与任务静默丢数据。现与 usage/models 同口径严格归一。
@@ -60,7 +93,7 @@
 
 自动签到与自动抽奖本来就由宿主的每日 checkin 钩子驱动（北京时间每账号每天一次），无需插件自建定时器。本轮修掉一个会让「自动」静默漏掉的缺陷，新增 5 条行为回归测试。
 
-- **子步骤失败被上报成 claimed，当天不再重试（奖励永久丢失）**：`outcome` 初��化为 `"claimed"` 后再未被改写，签到 POST 失败、任务列表读取失败、抽奖失败（含部分成功后的续抽失败）一律上报 claimed。宿主据此把当天记为已领完，不再重试，那天的签到积分与免费抽奖次数就永久丢了。现改为任一奖励步骤失败即 `failed`，宿主当天继续重试；重试安全，因为已签到走 claimedToday 幂等分支、任务走 done 列表、抽奖走 remaining=0，都不会重复领取。
+- **子步骤失败被上报成 claimed，当天不再重试（奖励永久丢失）**：`outcome` 初始化为 `"claimed"` 后再未被改写，签到 POST 失败、任务列表读取失败、抽奖失败（含部分成功后的续抽失败）一律上报 claimed。宿主据此把当天记为已领完，不再重试，那天的签到积分与免费抽奖次数就永久丢了。现改为任一奖励步骤失败即 `failed`，宿主当天继续重试；重试安全，因为已签到走 claimedToday 幂等分支、任务走 done 列表、抽奖走 remaining=0，都不会重复领取。
 - **任务/抽奖抛错被空 catch 吞掉**：原来 `catch {}` 让用户看不到任何原因。现把错误文案并入汇总消息。
 - 已领完的正常一天（已签到 + 无剩余抽奖）仍为 claimed，不会让宿主对已完成的日子无限重试。
 
@@ -71,7 +104,7 @@
 
 本轮重点复查第九轮改动本身，修掉 8 类缺陷，其中 2 类是第九轮修复自己引入的回归。新增 11 条行为回归测试。
 
-- **Cookie 撇号吞掉后续全部 cookie（第九轮引入，凭据级）**：第九轮的引号感知切分在值的任意位置遇引号就进引号态，而 buildCookieHeader 并不给撇号加引号。`nick=O'Brien; BDUSS=SECRET; bce-user-info=CSRF` 被解析成一条 cookie，BDUSS 与 csrf ���段丢失；mergeSetCookies 还会因此认不出重名而追加出 `BDUSS=OLD; BDUSS=NEW`，服务端取旧值使轮换再次失效。现只有「值的首个非空白字符」是引号才开引号态。
+- **Cookie 撇号吞掉后续全部 cookie（第九轮引入，凭据级）**：第九轮的引号感知切分在值的任意位置遇引号就进引号态，而 buildCookieHeader 并不给撇号加引号。`nick=O'Brien; BDUSS=SECRET; bce-user-info=CSRF` 被解析成一条 cookie，BDUSS 与 csrf 字段丢失；mergeSetCookies 还会因此认不出重名而追加出 `BDUSS=OLD; BDUSS=NEW`，服务端取旧值使轮换再次失效。现只有「值的首个非空白字符」是引号才开引号态。
 - **到期预警被「额度未知」分支吞掉（第九轮引入）**：第九轮把 usedPoints 缺失的池整体排除后，runsOutAt 也一并消失，用户积分静默作废。现总量已知即按「尚未使用」估剩余照常预警，且「额度未知」分支同样输出 runsOutAt；对外报告的 used 仍严格不编造。
 - **联合类型参数被清空**：顶层 parameters 是 anyOf/oneOf 时，fixTool 强注 type:object 后 properties 留空，工具全部参数悄悄消失。现取第一个带 properties 的分支提上来，组合键保留。
 - **无 tools 时 tool_choice 悬空**：请求不带 tools 却带 tool_choice 时原样透传，网关报未知工具。现删除。
@@ -150,10 +183,10 @@
 
 ## 0.3.11 全面自检修复（第二轮）
 
-- **��发/错误映射**：body 空闲看门狗只套 `text/event-stream`，200+JSON 错误信封解 body 归一业务码（契约 A1）；`data:` 跨分块拼接检测，不再误杀健康流；看门狗改 pull 驱动保留背压；首字节超时真正 `abort` 底层 fetch 并丢弃迟到响应（不再僵尸泵）；`UPSTREAM_TIMEOUT_MS=0` 不再连���关掉 body 看门狗；客户端取消映射 **499**（不当 504 失败）；401/403 重试撞 429 走同一套归一（防宿主重试风暴）；429 透传 `Retry-After`；图片内联下载加内部看门狗 + 流式 10MiB 上限；非法头/请求体/`getOutputLimit` 异常包成错误响应。
+- **并发/错误映射**：body 空闲看门狗只套 `text/event-stream`，200+JSON 错误信封解 body 归一业务码（契约 A1）；`data:` 跨分块拼接检测，不再误杀健康流；看门狗改 pull 驱动保留背压；首字节超时真正 `abort` 底层 fetch 并丢弃迟到响应（不再僵尸泵）；`UPSTREAM_TIMEOUT_MS=0` 不再连带关掉 body 看门狗；客户端取消映射 **499**（不当 504 失败）；401/403 重试撞 429 走同一套归一（防宿主重试风暴）；429 透传 `Retry-After`；图片内联下载加内部看门狗 + 流式 10MiB 上限；非法头/请求体/`getOutputLimit` 异常包成错误响应。
 - **工具清洗**：畸形 `anyOf/oneOf/allOf` 非数组不再炸请求；本地 `$ref` 先内联再删 `$defs`（不留悬空引用）；空 `arguments:""` 归一 `{}`；缺 type 有 `items` 推断 array；tuple `items` 保留数组；工具名按 `^[A-Za-z0-9_-]{1,64}$` 规范化 + 重名去重；扁平 tool 形状归一成嵌套。
 - **console-api**：body 读取错误进 `apiError` 信封；成功码归一 `0/200/"0"/success:true/缺 code 带 result`；HTML 登录页判定收紧（WAF/维护页不误杀账号）；`Set-Cookie` 删除语义（`Max-Age<=0`/过期）移除该 cookie；`user/info` 超时归类与 `request` 一致（504）。
-- **CLI**：`restore/import` 写回 `type:"oauth"`（宿主续期调度才���，自愈闭环不再被打断）；失败路径退出码非 0；`--uid` 缺值报错；新账号 key 查重；空 uid 不匹配。
+- **CLI**：`restore/import` 写回 `type:"oauth"`（宿主续期调度才认，自愈闭环不再被打断）；失败路径退出码非 0；`--uid` 缺值报错；新账号 key 查重；空 uid 不匹配。
 - **装配**：`body_dedupe` 改 getter 运行时切换即生效；live 失败回退静态挂 `magpie.fellBack` 标记；全链路改用宿主注入 `options.fetch`（代理/路由）。
 - 回归测试 **110/110** 通过（新增 S1-S7、K1-K5、C1/C4/C5、CLI 退出码等 22 条断言）。
 

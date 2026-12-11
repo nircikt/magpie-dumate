@@ -47,7 +47,7 @@ export function matchProfile(profiles, { uid = "", profileId = "" } = {}) {
  */
 export async function waitForCapture({
   poll, onCapture, timeoutMs, intervalMs = 1_000, retryGapMs = 5_000,
-  signal, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  signal, isAlive, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
   const deadline = now() + timeoutMs
   let lastHeader = ""
@@ -55,6 +55,9 @@ export async function waitForCapture({
   let lastAttemptAt = -Infinity
   while (now() < deadline) {
     if (signal?.aborted) throw new Error("登录已取消")
+    // 用户把登录窗口关掉后没有任何 cookie 会再来，死等满 timeoutMs（默认 5 分钟）
+    // 只会让宿主 callback 挂死，最后还报误导性的「登录超时」。
+    if (isAlive && !isAlive()) throw new Error("浏览器窗口已关闭，登录中止")
     const captured = await poll().catch(() => null)
     if (captured && typeof captured.header === "string" && captured.header) {
       const changed = captured.header !== lastHeader
@@ -95,11 +98,20 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
         child.once("exit", () => { clearTimeout(t); resolve() })
       })
     }
+    // 先睡再试：原来 sleep 在失败之后且用本次的 ms，实际重试落在 0/0/200/700ms，
+    // 注释想要的第 4 次（~1000ms 后）从未发生 —— Windows 文件锁常在 kill 后 ~1s 才释放，
+    // 于是「导入成功」但一次性 profile 静默泄漏在 %TEMP%。
+    let lastErr = null
     for (const ms of [0, 200, 500, 1_000]) {
-      try { rmSync(profile, { recursive: true, force: true }); return } catch { if (ms) await new Promise((r) => setTimeout(r, ms)) }
+      if (ms) await new Promise((r) => setTimeout(r, ms))
+      try { rmSync(profile, { recursive: true, force: true }); return } catch (e) { lastErr = e }
     }
+    // 四次都删不掉不能静默 return：泄漏必须让人看见，否则 %TEMP% 越积越多无人知道。
+    console.warn(`[dumate] 一次性登录 profile 清理失败（已重试 4 次）：${profile} — ${lastErr?.message ?? lastErr}`)
   }
   const deadline = Date.now() + timeoutMs
+  // 子进程还活着吗（spawn 失败或已退出都算死）。窗口被关掉后立刻失败，别死等满超时。
+  const alive = () => !spawnError && (child == null || (child.exitCode === null && child.signalCode === null))
   try {
     const port = await browserInternal.freePort()
     child = spawn(found.path, [
@@ -119,6 +131,7 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
       if (spawnError) throw new Error(`受控浏览器启动失败：${spawnError?.message ?? spawnError}`)
+      if (!alive()) throw new Error("浏览器窗口已关闭，登录中止")
       try {
         const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })
         if (res.ok) {
@@ -162,8 +175,8 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
       return r
     }
     const verdict = onCapture
-      ? await waitForCapture({ poll, onCapture: report, timeoutMs: Math.max(1, deadline - Date.now()), signal })
-      : await waitForCapture({ poll, onCapture: async () => ({ done: true }), timeoutMs: Math.max(1, deadline - Date.now()), signal })
+      ? await waitForCapture({ poll, onCapture: report, timeoutMs: Math.max(1, deadline - Date.now()), signal, isAlive: alive })
+      : await waitForCapture({ poll, onCapture: async () => ({ done: true }), timeoutMs: Math.max(1, deadline - Date.now()), signal, isAlive: alive })
     return { cookies: verdict.cookies, result: verdict.result }
   } finally {
     await cleanup()

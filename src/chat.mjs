@@ -270,8 +270,12 @@ function lockIsStale(path) {
     } catch (e) {
       return e?.code === "ESRCH"
     }
-  } catch {
-    return true
+  } catch (e) {
+    // 读内容瞬态失败（EPERM/EACCES/EBUSY：AV 扫描、ACL）不能判死——
+    // 判 true 会把「mtime 新鲜 + PID 活着」的活锁删掉，跨进程互斥被瞬态
+    // 读错误破坏，并发 burst 重现 429 风暴。保守判活，让调用方继续等待。
+    // stat 都失败的（ENOENT：锁刚好被释放）才按「可抢」处理。
+    return e?.code === "ENOENT"
   }
 }
 
@@ -281,6 +285,7 @@ async function acquireFileLock(key, signal) {
   const { lock } = gatePaths(key)
   const token = randomUUID()
   let transientAttempts = 0
+  let staleUnlinkFails = 0
   for (;;) {
     if (signal?.aborted) throw abortError()
     try {
@@ -310,8 +315,20 @@ async function acquireFileLock(key, signal) {
       }
     } catch (e) {
       if (e?.code === "EEXIST") {
+        // 锁路径被目录占据：永远不可能成为合法锁，也 unlink 不掉。直接退回进程内闸门。
+        // 原来这里 lockIsStale(EISDIR)=true → unlink EPERM 被吞 → continue，
+        // 是一条无 await 无上限的**同步死循环**，整个进程的事件循环被饿死。
+        try { if (statSync(lock).isDirectory()) return () => {} } catch {}
         if (lockIsStale(lock)) {
-          try { unlinkSync(lock) } catch {}
+          let gone = false
+          try { unlinkSync(lock); gone = true } catch {}
+          if (gone) continue
+          // stale 但删不掉（目录占据 / EPERM）：这里若直接 continue 就是
+          // **同步死循环**——本分支无 await 无 sleep 无上限，事件循环被彻底饿死，
+          // 整进程所有请求与定时器冻结。让出事件循环并计次，退回进程内闸门。
+          staleUnlinkFails += 1
+          if (staleUnlinkFails >= 3) return () => {}
+          await abortableSleep(40 + Math.floor(Math.random() * 40), signal)
           continue
         }
         await abortableSleep(40 + Math.floor(Math.random() * 40), signal)
@@ -374,7 +391,10 @@ async function persistGate(key, g) {
         g.interval = shared.interval
         g.okStreak = shared.okStreak
         g.updatedAt = shared.updatedAt
-      } else if (shared.interval > g.interval) {
+      } else if (shared.updatedAt > g.updatedAt && shared.interval > g.interval) {
+        // 只在共享态**更新**时才采纳更大的 interval。否则 reserveStart 留下的旧
+        // interval 会把刚减半的退避覆盖回去，退避只升不降，账号被长期困在 429 里，
+        // 「连续 3 次成功回落」形同失效。
         g.interval = shared.interval
       }
     }
@@ -934,6 +954,8 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
         fresh = await tokenManager.getBearer(c)
       } catch (e) {
         if (e?.signIn === "expired") return withSignIn(res, "expired")
+        // 早退也要 cancel 未读 body，否则原 401 的 socket 挂着等 GC（反复即泄漏）。
+        cancelBody(res)
         return errorResponse(`DuMate 刷新 token 失败：${String(e?.message ?? e)}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
       }
       // 原 401 响应到此确定丢弃（重试或报错都不再回传它的 body）：取消释放连接。

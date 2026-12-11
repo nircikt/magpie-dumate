@@ -5,6 +5,8 @@
 const QUOTA_PATH = "/api/dumate/points/quota_overview"
 const QUOTA_QUERY = { timezone: "Asia/Shanghai", clientType: "desktop", ignoreLoginBonus: "true" }
 
+import { cookieFingerprint } from "./cookie.mjs"
+
 const PLAN_NAMES = {
   plan_experience: "体验版",
   plan_pro: "Dumate Pro",
@@ -66,7 +68,10 @@ export function computeUsage(result) {
   // 顶层数值有效时优先用顶层，否则退回分池求和（旧接口 / 字段缺失）。
   const topTotal = strictNum(r.totalPoints)
   const topUsed = strictNum(r.usedPoints)
-  const authoritative = topTotal !== null && topTotal > 0 && topUsed !== null && topUsed >= 0
+  // 「报了 0」不等于「没报」：顶层明确 totalPoints=0/usedPoints=0（账号无 active 包、
+  // 已耗尽）必须如实报告，兜底 unknown 会让耗尽账号被误判成额度未知（违 O5/O1——
+  // 分池路径对 0/0 如实报，顶层路径却兜底，同语义两条路径不一致）。
+  const authoritative = topTotal !== null && topTotal >= 0 && topUsed !== null && topUsed >= 0
   const total = authoritative ? topTotal : pooledTotal
   const used = authoritative ? topUsed : pooledUsed
   const remaining = Math.max(0, Math.round((total - used) * 100) / 100)
@@ -136,7 +141,10 @@ export function createUsage(deps) {
     }
     const creds = deps.credsOf(auth)
     if (!creds.cookieHeader) return { error: "未登录", signIn: "expired" }
-    const key = creds.uid || deps.credsOf(auth).cookieHeader.slice(0, 24)
+    // 空 uid 不能用 cookie 头前 24 字符当缓存键：同机浏览器两账号共享 BAIDUID，
+    // 头前缀必然相同 → 跨账号互串额度（账号 B 拿到 A 的 used/total，等于编造）。
+    // auth-store/CLI 已用完整 cookieFingerprint 区分空 uid 账号，这里同口径。
+    const key = creds.uid || cookieFingerprint(creds.cookieHeader)
     const now = Date.now()
     const hit = cache.get(key)
     if (hit && now < hit.at) {
