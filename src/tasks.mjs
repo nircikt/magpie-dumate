@@ -13,7 +13,7 @@
 
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { GATEWAY_BASE, CHAT_UA } from "./context.mjs"
+import { GATEWAY_BASE, CHAT_UA, CLIENT_VERSION } from "./context.mjs"
 import { readJson, writeJson } from "./store.mjs"
 
 const ACTIVITY = "/api/dumate/activity"
@@ -149,6 +149,9 @@ const TASK_MODEL_CANDIDATES = ["deepseek-v41-flash", "model-text", "qwen4-max"]
 async function askWithFallback({ fetchImpl, bearer, query, deviceId, deadlineMs }) {
   let lastError
   for (const model of TASK_MODEL_CANDIDATES) {
+    // 外层 withTimeout 已超时返回后，本循环若继续就会再发未计数的提问（僵尸扣费）。
+    // 每个候选前查预算，到点即停。
+    if (Date.now() >= deadlineMs) break
     try {
       await sendTaskQuery({ fetchImpl, bearer, query, deviceId, deadlineMs, model })
       return model
@@ -176,7 +179,7 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
   let tasks = []
   try {
     const result = await withTimeout(
-      api.post(TASK_PATHS.tasks, { device: "pc", version: "1.0.100" }),
+      api.post(TASK_PATHS.tasks, { device: "pc", version: CLIENT_VERSION }),
       TASK_LIMITS.listTimeoutMs,
       "growth-plan/tasks",
     )
@@ -243,3 +246,5 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
   save()
   return summary
 }
+
+export const _internal = { askWithFallback, sendTaskQuery, classifyTask }

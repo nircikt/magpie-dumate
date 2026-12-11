@@ -44,6 +44,51 @@ test("③ 整体重复（前半==后半）砍半", () => {
   ])
 })
 
+test("③-b 工具结果即使 content 相同也不折叠（不同 tool_call_id）", () => {
+  const m = [
+    { role: "user", content: "查两个城市" },
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        { id: "a", type: "function", function: { name: "weather", arguments: "{}" } },
+        { id: "b", type: "function", function: { name: "weather", arguments: "{}" } },
+      ],
+    },
+    { role: "tool", tool_call_id: "a", content: '{"temp":20}' },
+    { role: "tool", tool_call_id: "b", content: '{"temp":20}' },
+  ]
+  assert.equal(dedupeMessages(m), m, "工具轨迹必须原样保留")
+  const out = slimChatBody(JSON.stringify({ model: "x", messages: m }), { minBytes: 1 })
+  assert.equal(out, null, "只有工具结果重复时不应改写请求体")
+})
+
+test("③-c 相邻 assistant 同 content 但 tool_calls 不同不折叠", () => {
+  const m = [
+    { role: "user", content: "go" },
+    { role: "assistant", content: "", tool_calls: [{ id: "a", type: "function" }] },
+    { role: "assistant", content: "", tool_calls: [{ id: "b", type: "function" }] },
+  ]
+  assert.equal(dedupeMessages(m), m)
+})
+
+test("③-d 整体重复里含工具消息时不砍半", () => {
+  const block = [
+    { role: "user", content: "q" },
+    { role: "tool", tool_call_id: "a", content: "same" },
+  ]
+  const m = [...block, ...block]
+  const out = dedupeMessages(m)
+  assert.equal(out.length, 4)
+  assert.deepEqual(out.filter((x) => x.role === "tool").map((x) => x.tool_call_id), ["a", "a"])
+})
+
+test("③-e 旧式 function_call 轨迹也不折叠", () => {
+  const call = { role: "assistant", content: null, function_call: { name: "f", arguments: "{}" } }
+  const m = [call, { ...call }, { role: "function", name: "f", content: "r" }, { role: "function", name: "f", content: "r" }]
+  assert.equal(dedupeMessages(m), m)
+})
+
 test("不重复时返回原数组（引用相等，不改动）", () => {
   const m = [
     { role: "user", content: "Q1" },

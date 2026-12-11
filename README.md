@@ -7,23 +7,85 @@
 - **provider id**：`dumate`（agent 里用 `dumate/<model>` 选模型）
 - **许可**：MIT
 
+## 0.3.15 全面自检修复（第六轮）
+
+- **错误体读取 0=不限时语义不一致**：第五轮新增的 `errorBodyText()` 用 `setTimeout(ms)` 做空闲上限，但 `MAGPIE_DUMATE_ERROR_BODY_MS=0` 时 `setTimeout(0)` 会**立即触发**→ 错误体永远读不出（429 永远兜底文案、403 永远判不了失效、400 永远不映射）。而 `UPSTREAM_TIMEOUT_MS` / `BODY_IDLE_MS` 的 0 都是「禁用」语义。统一为 `ms<=0` 不限时直读。
+- **错误体无体积上限可 OOM**：`errorBodyText()` 原来把整个错误体读进内存无上限，上游回超大错误体（恶意/异常）会读爆内存。加 **64KB 体积上限**：单块超预算只留剩余额度即截断取消，错误体通常 <1KB、匹配关键词前 64KB 足够。
+- 回归测试 **141/141** 通过（新增 R6 两条：ms=0 完整读出、256KB 错误体截断到 64KB 并取消释放）。vendor `device_info.node` SHA256 校验 OK。
+
+## 0.3.14 全面自检修复（第五轮）
+
+- **错误体读取挂死（B）**：首字节超时只覆盖请求/响应头、200 JSON 有独立空闲看门狗，但 429/403/400 的错误体读取在两条路径之外——上游回错误状态后把 body 挂住不吐时，原来 `await res.json()` / `await res.clone().text()` 会让请求**永久挂死**、串行节流队列整条堵死。新增 `errorBodyText()`（reader 直读 + 10s 上限，超时即 cancel 释放连接），429 归一 / 403 登录判定 / 400 死模型映射三处全部走它：读不出内容时 429 给限流兜底文案、403 保守透传不杀账号、400 不误映射。可用 `MAGPIE_DUMATE_ERROR_BODY_MS` 调上限。
+- **SSE 包装流 cancel 的 unhandledRejection（A）**：`withBodyIdleTimeout` 的 cancel 回调里 `reader.cancel(reason)` 未接拒绝 Promise——源 reader 已 error 时 cancel() 返回**拒绝 Promise**（非同步抛），会变成 unhandledRejection 崩宿主。补 `?.catch?.()`（与第三轮同型修复，此处遗漏）。
+- **图片下载连接泄漏（C）**：`inlineRemoteImage` 三条早退路径（非 200 / 非图片 MIME / content-length 声明超限）直接 `return null` 不消费 body，未读响应悬着占住连接。三条路径补 `cancelBody(res)` 主动释放。
+- 回归测试 **139/139** 通过（新增 R5 六条：cancel 拒绝 Promise 不外泄、429/400/403 挂住体限时限行、errorBodyText 超时取消、图片早退三路径释放）。
+
+## 0.3.13 全面自检修复（第四轮）
+
+- **模型目录策展（实测每个 id 的最小 chat 请求）**：上游 `/models` 列 58 个模型，但其中 **BG-6-S/6.1-S/6.2-A/6.2-S、minimax-m4、glm-54、ernie-v55-flash-preview、doubao-seed-2-1-lite** 经 OpenAI 兼容聊天路径一律被网关回 `400 required headers invalid`（官方客户端走专有协议，第三方接不了）。这些死模型原来被当主力暴露，用户选到就用不了（GUI 红叉）。现从默认主力目录与静态兜底剔除，并补入实测 `200` 可用的 **kimi-k3、qwen3.8-max、qwen38-flash、glm-5、doubao-seed-2-0-pro、qwen3.5-397b-a17b、qwen3.5-35b-a3b、ernie-4.5-turbo-vl-32k**，默认主力 11 → **14 个全可用**。
+- **GPT 系列**：上游 `/models` 无任何 GPT 模型，`gpt-4o` 实测 `404 invalid_model「api not registered」`——DuMate 不提供 GPT，非插件可修；目录不再列任何 gpt-*。
+- **静态兜底能力按实测**：收图/视频的主力（deepseek-v41-flash、kimi-k31/k3、qwen4-max、qwen3.8-max、qwen38-flash、glm-53-flash）`attachment`/`capabilities.input.image` 改为真（原来兜底时全标 `attachment:false`，live 失败回退就静默关图片能力）；纯文本主力不误标。
+- **死模型错误可读化**：聊天路径把网关 `400 required headers invalid` 映射成**模型级 404 `model_unavailable`**（只搁置该模型、`signIn:kept` 不杀账号），附「请改用主力模型」提示；普通 400 原样透传不误伤。
+- 回归测试 **133/133** 通过（新增 R4 目录策展/死模型过滤/静态能力/live 模态/400→404 映射共 6 条，重写目录相关断言为主力表驱动）。
+
+## 0.3.12 全面自检修复（第三轮）
+
+- **永挂/泄漏**：`device_info.node` worker 静默退出（exit 0 无消息）不再让设备派生 Promise 永挂（原来整条登录/请求链卡死）；浏览器登录的 CDP 调用加 5s 超时 + ws close 落定（页面跳转/渲染崩溃不再挂死登录轮询）；登录失败路径等浏览器真正退出再删一次性 profile（Windows 文件占用不再泄漏 `%TEMP%\dumate-login-*`）；`writeJson` rename 全败时清掉 tmp（`~/.cache/magpie` 不再积 `*.tmp-*` 垃圾）。
+- **转发/重试**：401/403 重试每次重新生成 `X-Dumate-Request-Id`/`Traceparent`/`Baggage`（上游不再把重试当重复请求）；被丢弃的 401/403/429 原响应 body 读尽或取消（连接不再挂着等 GC）；403 WAF 的 3s 等待可被用户取消打断（取消映射 499，不再照发重试）；`cancel()` 对 locked 流返回拒绝 Promise 的坑统一接住（不再 unhandledRejection 崩宿主）。
+- **任务/抽奖**：任务提问外层超时后候选循环立即停发（不再僵尸扣费）；draw 专用 POST 与 console-api 同源头部（channel/version/UA 不再漂移）、成功码归一 `0/200/"0"/success:true`、正文读取失败带分类、HTTP 401 一律会话失效而 403 WAF 不杀账号；`prize_type` 大小写不敏感。
+- **装配/额度**：`loadModels` 与登录/续期的 `fetchUserInfo` 补上宿主注入 `options.fetch`（第二轮遗漏的三个调用点）；usage 缓存/单飞表挂 `globalThis`（gateway 与 GUI 多实例共享，同账号并发只打一次 quota）；登录成功对象 `type:"success"` 最后写。
+- 回归测试 **126/126** 通过（新增 W1/D1/D2/B1/T3/DR1/SSE 遗留/usage 单飞共 16 条）；cli 测试清理改挂 `after()`，不再泄漏 `%TEMP%\dum-cli-*`。
+
+## 0.3.11 全面自检修复（第二轮）
+
+- **��发/错误映射**：body 空闲看门狗只套 `text/event-stream`，200+JSON 错误信封解 body 归一业务码（契约 A1）；`data:` 跨分块拼接检测，不再误杀健康流；看门狗改 pull 驱动保留背压；首字节超时真正 `abort` 底层 fetch 并丢弃迟到响应（不再僵尸泵）；`UPSTREAM_TIMEOUT_MS=0` 不再连���关掉 body 看门狗；客户端取消映射 **499**（不当 504 失败）；401/403 重试撞 429 走同一套归一（防宿主重试风暴）；429 透传 `Retry-After`；图片内联下载加内部看门狗 + 流式 10MiB 上限；非法头/请求体/`getOutputLimit` 异常包成错误响应。
+- **工具清洗**：畸形 `anyOf/oneOf/allOf` 非数组不再炸请求；本地 `$ref` 先内联再删 `$defs`（不留悬空引用）；空 `arguments:""` 归一 `{}`；缺 type 有 `items` 推断 array；tuple `items` 保留数组；工具名按 `^[A-Za-z0-9_-]{1,64}$` 规范化 + 重名去重；扁平 tool 形状归一成嵌套。
+- **console-api**：body 读取错误进 `apiError` 信封；成功码归一 `0/200/"0"/success:true/缺 code 带 result`；HTML 登录页判定收紧（WAF/维护页不误杀账号）；`Set-Cookie` 删除语义（`Max-Age<=0`/过期）移除该 cookie；`user/info` 超时归类与 `request` 一致（504）。
+- **CLI**：`restore/import` 写回 `type:"oauth"`（宿主续期调度才���，自愈闭环不再被打断）；失败路径退出码非 0；`--uid` 缺值报错；新账号 key 查重；空 uid 不匹配。
+- **装配**：`body_dedupe` 改 getter 运行时切换即生效；live 失败回退静态挂 `magpie.fellBack` 标记；全链路改用宿主注入 `options.fetch`（代理/路由）。
+- 回归测试 **110/110** 通过（新增 S1-S7、K1-K5、C1/C4/C5、CLI 退出码等 22 条断言）。
+
+## 0.3.10 全面自检修复
+
+- 跨进程闸门补锁所有权 token、原子状态写（tmp+rename）、Windows 瞬态 fs 错误重试、stale 锁下限 1s/默认 5s；慢响应回写不再把共享 `lastStart` 回退；401 重试里的取消/网络错不再误标 `signIn:expired`；只有 2xx 计入退避回落。
+- `auth.refresh` 校验 `user/info.bceAccountId` 与账号记录一致，Cookie 串号时不续期。
+- 静态兜底模型同时写 `tool_call`/`toolcall`，动态兜底不再静默关工具；静态 `capabilities.output` 写全五类布尔。
+- `body-slim` 豁免旧式 `function_call` 轨迹；`usage` 无额度数据时省略 `used/amount/limit`，`runsOut` 不超过剩余总量，错误路径保留 `signIn:kept`；`outputLimits` 按账号分桶。
+- 回归测试 **88/88** 通过（新增锁阻塞/stale 自愈/损坏状态/慢响应回退、身份串号、5xx 保留、legacy function_call、额度未知/runsOut 钳制等断言）。
+
+## 0.3.9 修复摘要
+
+- 账号级节流闸门补上**跨进程**协调：`globalThis` 只在同一 `magpie-bun.exe` 内共享，网关/GUI/后台任务各起 host 时原来仍会并发 burst。现在用 `%TEMP%\magpie-dumate-gates\<sha256(account)>.json` 共享 `lastStart/interval`，原子 `.lock` 保护「读状态→抢发起时间→写状态」；429 抬高的退避间隔也会被其它进程读到。
+- 锁只覆盖毫秒级状态读写，不覆盖网络请求；崩溃残留锁按 mtime/PID 判死。`MAGPIE_DUMATE_GATE_FILE=0` 可退回纯进程内闸门，`MAGPIE_DUMATE_GATE_DIR` 可指定状态目录。
+- 回归测试 **75/75** 通过（0.3.8 的 73 项 + 2 项跨模块实例共享状态断言）。
+
+## 0.3.8 修复摘要
+
+- 请求体无损去重不再误删并行工具结果（同 content、不同 `tool_call_id`）；工具轨迹整段豁免。
+- `显示全部模型` 开关从死代码变成真实过滤：默认只列 11 个主力聊天模型，开启列出全部 live 模型。
+- 静态快照移除已下线的 `gpt-6-sol` 等旧 ID，换成当前 live 目录里的主力模型。
+- 浏览器/手动粘贴登录在 7 天 TTL 到期前会用现有 Cookie 重新校验并顺延；真失效才标账号 expired。
+- `token/get` 现在依次尝试主站 + 两个备用 host（仅网络/非 JSON/5xx 才切），少一个备用路径的可用性缺口。
+- 积分卡片优先用上游顶层 `totalPoints/usedPoints` 总账（旧口径只算 active 分池，实测少显示 3340 积分），并透出「模型限流中」。
+- 回归测试 73/73 通过（原 62 项 + 11 项新断言）。
+
 ## 功能
 
 | 能力 | 说明 |
 |---|---|
 | **三种登录方式** | ① 浏览器登录/注册（自动抓 Cookie，隔离临时窗口，不碰日常浏览器数据）② 从 DuMate 桌面客户端只读导入（多账号逐 profile，AES-256-GCM 解密）③ 手动粘贴 Cookie |
-| **登录态自愈** | 登录成功即把凭据副本写到 `~/.cache/magpie`（0600）；宿主重启/回写导致账号丢失后，`magpie-plugin dumate restore` 一键写回，不再重复登录 |
-| **实时模型目录** | 登录后拉 live `GET /gateway/apis/v1/models`（实测 34 个），按白名单过滤内部路由/嵌入/画图模型；目录接口失败回退内置快照 |
+| **登录态自愈（0.3.8 补强）** | 登录成功即把凭据副本写到 `~/.cache/magpie`（0600）；宿主重启/回写导致账号丢失后，`magpie-plugin dumate restore` 一键写回。桌面源重读客户端；浏览器/手动粘贴源在到期前用现有 Cookie 实测 `user/info`，有效就顺延 7 天，真失效才报 `signIn:expired` |
+| **实时模型目录** | 登录后拉 live `GET /gateway/apis/v1/models`；默认只列 11 个主力聊天模型，打开「显示全部模型」列出全部（实测 35 个），仍过滤内部路由/嵌入/画图模型；目录接口失败回退内置快照（0.3.8 已换成当前实存 ID） |
 | **聊天直通** | Cookie → 网关 Bearer token（服务端约 24h，提前 5 分钟刷新）→ `chat/completions`；流式原样直通，不读流、不缓冲 |
 | **请求体适配** | 默认 `max_tokens` 钳 32768（调用方更小值保留）；流式自动补 `stream_options.include_usage`；纯工具 assistant 轮 `content:null`；远程 http(s) 图片本机下载转 data URI（≤10MiB、15s） |
 | **请求体修形（0.3.1）** | 网关比 OpenAI 官方严，`tools[].function.parameters` 必须是 `{"type":"object","properties":{…}}`：缺 `type` 补上、`type` 是数组收敛成单类型、布尔 schema 换成空 object、`required` 剔除非字符串、`tool_calls[].function.arguments` 强制字符串、空 `tools:[]` 连 `tool_choice` 一起删。修完再发，避免 `tools.function.parameters.type must be "object"` 这类 400 |
-| **账号级节流（0.3.3）** | 同一账号的请求**全进程串行**（闸门挂在 `globalThis`，网关对话与 GUI 模型测试共用一条队列，不会各排各的队）。基础间隔 **10 秒**（≈6 次/分，`MAGPIE_DUMATE_MIN_INTERVAL_MS` 可调，0 = 只串行不间隔）；一旦上游回 429，间隔跳到 **≥30 秒**并按 `retry-after`/指数退避（上限 5 分钟），连续 3 次成功后再逐级回落。等待期间响应 `AbortSignal`：客户端取消（如 GUI 测试 60s 超时）的请求**不会**再发上游。体验版限流额度极低（实测 2 分钟 25 次请求即触发 `user_rate_limit_exceeded`，冷却 2 小时以上） |
+| **账号级节流（0.3.9）** | 同一账号的请求**跨进程串行**：进程内挂 `globalThis`，进程间用 `%TEMP%\magpie-dumate-gates` 共享 `lastStart/interval` 并原子抢锁；网关对话、GUI 模型测试、后台任务不会各排各的队。基础间隔 **10 秒**（≈6 次/分，`MAGPIE_DUMATE_MIN_INTERVAL_MS` 可调，0 = 只串行不间隔）；一旦上游回 429，间隔跳到 **≥30 秒**并按 `retry-after`/指数退避（上限 5 分钟），连续 3 次成功后再逐级回落，退避状态同步给其它进程。等待期间响应 `AbortSignal`：客户端取消（如 GUI 测试 60s 超时）的请求**不会**再发上游。体验版限流额度极低（实测 2 分钟 25 次请求即触发 `user_rate_limit_exceeded`，冷却 2 小时以上） |
 | **上游 WAF 403 重试（0.3.3）** | 上游偶发 0.6s 内弹 Cloudflare 式拦截（`site owner has blocked access`，实测 gpt-6-astra）：非登录失效的 403 等 3 秒自动重试一次；登录失效 403 仍原样上报不重试 |
 | **积分额度** | 卡片显示套餐与积分余额（分池统计，只算搭子活跃包），带到期预警；额度数据用于智能路由排序 |
 | **每日签到 + 抽奖** | 自动调用 `loginBonusInfo` / `loginBonus` 领取每日积分（积分数取服务端计数器增量）；签到后顺手抽掉当天免费抽奖次数（`auto_draw` 选项，默认开；中奖自动入账，实物/月卡提示需在 DuMate 客户端领取） |
 | **成长计划任务** | 签到后自动过一遍官方任务板：零成本行为类任务直接上报；提问类任务（`QUERY_INPUT`）用模型代答后上报（成本约 1-2 积分/条，奖励高于成本，模型自动回退）；手机端/邀请类任务不碰。奖励（积分/抽奖次数）自动入账 |
 | **设备指纹** | `X-Dumate-Device-Id` 按账号独立虚拟设备（反风控隔离）；可选「与本机同设备」模式 |
-| **错误语义** | 登录失效 → 401 + `signIn: expired`；限流 429 可重试；上游 5xx → 503；模型级错误不杀账号 |
+| **错误语义** | 登录失效 → 401 + `signIn: expired`；429 重建为含「余额不足」的错误体让宿主 fail-fast（不再指数重试烧 40s，0.3.7）；上游 5xx → 503；模型级错误不杀账号 |
 | **凭据安全** | 凭据由 magpie 账号槽保管；插件副本与设备 ID 只写 `~/.cache/magpie`（0600）；不写客户端目录，不存 token 明文副本 |
 
 ## 安装
@@ -50,6 +112,11 @@ magpie 宿主在**重启 / 插件重装 / 内存态回写**时可能把账号弄
 magpie-plugin dumate status    # 查看插件副本与宿主账号
 magpie-plugin dumate restore   # 把副本写回 ~/.config/magpie/plugin-auth.json（自动备份原文件）
 ```
+
+> `magpie-plugin` 这个 shim 由 bun 装在 `~/.config/magpie/plugins/node_modules/.bin/`，**不在普通终端 PATH**。
+> 若提示找不到命令，用全路径或直接用 node 跑 CLI：
+> `node ~/.config/magpie/plugins/node_modules/magpie-dumate/scripts/cli.mjs status`（`restore`/`import` 同理）。
+> 失败时退出码非 0（无副本/写失败=1，未知命令=2），便于脚本判断。
 
 然后让宿主重读：
 
@@ -86,7 +153,7 @@ DuMate 网关按 **token（输入 + 输出）计积分**，不是按次。实测
 因此：
 
 - **网关无会话记忆**（两轮独立请求，第二轮回空）：历史必须全量携带，不能像 ToDesk 那样「复用会话 + 截断历史」，截断即丢上下文。
-- 能省的是**重复字节**：插件默认开启 `请求体无损去重` —— 只折叠逐字节相同的重复消息（相邻重复、重复 system、整段历史重复粘贴），删的是纯重复、不丢信息；请求体小于 1KB 直接跳过（快路径，不解析 JSON）。
+- 能省的是**重复字节**：插件默认开启 `请求体无损去重` —— 只折叠逐字节相同的重复消息（相邻重复、重复 system、整段历史重复粘贴），删的是纯重复、不丢信息；请求体小于 1KB 直接跳过（快路径，不解析 JSON）。**工具结果带不同 `tool_call_id`、assistant 带不同 `tool_calls` 时永不折叠**（0.3.8 修复：旧版会把两个同内容的并行工具结果误删一个）。
 - 输出 token 是扣费大头：`max_tokens` 已钳 32768（调用方更小值保留），推理模型给 ≥512 输出预算。
 
 ## 插件选项
@@ -96,7 +163,7 @@ DuMate 网关按 **token（输入 + 输出）计积分**，不是按次。实测
 | 自动任务 | 开 | 签到后完成成长计划任务（零成本任务直接上报；提问类用便宜模型代答，成本约 1-2 积分、奖励更高）。 |
 | 自动抽奖 | 开 | 每日签到后抽掉当天免费抽奖次数（中奖入账；实物/月卡提示需在客户端领取）。 |
 | 与本机同设备 | 关 | 关：每账号独立虚拟设备指纹（推荐）；开：与本机官方客户端同设备。 |
-| 显示全部模型 | 关 | 开：列出上游全部模型；关：只列主力聊天模型。 |
+| 显示全部模型 | 关 | 开：列出上游全部模型；关：只列主力聊天模型。注意宿主已缓存的旧模型不会因插件过滤自动删除，需 `magpie provider models dumate -<model>` 逐个移除 |
 | 请求体无损去重 | 开 | 折叠逐字节相同的重复消息（相邻重复 / 重复 system / 整段重复粘贴），不丢信息；按 token 计费下省重复部分开销。 |
 
 ## 已知限制

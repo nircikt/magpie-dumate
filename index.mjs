@@ -28,6 +28,7 @@ import {
   MODELS,
   staticModels,
   DESKTOP_SESSION_TTL_MS,
+  BROWSER_SESSION_TTL_MS,
 } from "./src/context.mjs"
 import { buildCookieHeader, extractCsrfToken, hasRequiredCookies, parseCookieHeader, pickEssentialCookies } from "./src/cookie.mjs"
 import {
@@ -40,7 +41,7 @@ import {
 import { getDeviceIdForAccount } from "./src/device.mjs"
 import { createConsoleApi, fetchUserInfo } from "./src/console-api.mjs"
 import { createTokenManager } from "./src/token.mjs"
-import { loadModels, snapshotModels } from "./src/models.mjs"
+import { loadModels, snapshotModels, filterMainModels } from "./src/models.mjs"
 import { createChatFetch } from "./src/chat.mjs"
 import { credsOf, metadataOf } from "./src/credential.mjs"
 import { saveAuthBackup } from "./src/auth-store.mjs"
@@ -54,9 +55,8 @@ const CONSOLE_HOST = new URL(CONSOLE_BASE).hostname
 function successOf({ cookieHeader, cookies, uid, displayName, profileId, source, csrftoken }) {
   const expires = source === "desktop"
     ? Date.now() + DESKTOP_SESSION_TTL_MS
-    : Date.now() + 7 * 24 * 60 * 60_000 // browser/manual：7 天经验值；refresh 返回 undefined 不误标失效
+    : Date.now() + BROWSER_SESSION_TTL_MS
   return {
-    type: "success",
     access: `cookie:${cookieHeader}`,
     refresh: "",
     expires,
@@ -72,14 +72,20 @@ function successOf({ cookieHeader, cookies, uid, displayName, profileId, source,
       source,
       csrftoken: csrftoken || "",
     },
+    type: "success", // 最后写：防任何后续展开覆盖（契约 B2）
   }
 }
 
-export const DumateAuthPlugin = async (ctx = {}, _options) => {
+export const DumateAuthPlugin = async (ctx = {}, options) => {
   const option = (key) => ctx?.magpie?.option?.(PROVIDER, key) === true
-  // 未设置时返回 undefined（不是 false）：用于「默认开」的开关，显式关才 false。
+  // 宿主 optionValue 恒返回布尔（用户值或声明默认）；这里仍容错取原始值，显式关才 false。
   const optionRaw = (key) => {
     try { return ctx?.magpie?.option?.(PROVIDER, key) } catch { return undefined }
+  }
+  // 宿主注入 fetch 携带代理/路由处理；每请求现读，勿模块级快照（契约铁律 #3）。
+  const injectedFetch = (...args) => {
+    const f = options?.fetch
+    return (typeof f === "function" ? f : fetch)(...args)
   }
   const deviceMode = () => {
     let v
@@ -116,7 +122,7 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
     }
   }
 
-  const tokenManager = createTokenManager({ deviceId, deviceIdFor })
+  const tokenManager = createTokenManager({ deviceId, deviceIdFor, fetchImpl: injectedFetch })
 
   const consoleApiFor = (creds) =>
     createConsoleApi({
@@ -124,13 +130,14 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
       csrftoken: creds?.csrftoken ?? "",
       deviceId,
       deviceIdFor: () => deviceIdFor(creds),
+      fetchImpl: injectedFetch,
     })
 
-  const deps = { consoleApiFor, credsOf, deviceId, deviceIdFor, option, tokenManager }
+  const deps = { consoleApiFor, credsOf, deviceId, deviceIdFor, option, tokenManager, fetchImpl: injectedFetch }
   const usageFn = createUsage(deps)
   const checkinFn = createCheckin(deps)
 
-  let outputLimits = new Map()
+  const outputLimits = new Map() // accountKey -> Map<model, outputLimit>
 
   // ── 登录收尾：先打 user/info 校验（redirect manual + Set-Cookie 合并重试）──
   async function finishLogin({ cookies, source, profileId = "", bceAccountId = "", displayName = "" }) {
@@ -142,7 +149,7 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
     const loginDevice = (await deviceIdFor({ uid: bceAccountId })) || deviceId
     let info
     try {
-      info = await fetchUserInfo({ cookieHeader, csrftoken, deviceId: loginDevice })
+      info = await fetchUserInfo({ cookieHeader, csrftoken, deviceId: loginDevice, fetchImpl: injectedFetch })
     } catch (e) {
       return { type: "failed", error: `登录校验失败：${e?.message ?? e}` }
     }
@@ -352,36 +359,76 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
         },
       ],
 
-      // ③ 续期：仅 desktop 源重读；uid/profileId 严格隔离；返回合并结果
+      // ③ 续期：desktop 源重读桌面；browser/manual 源用现有 Cookie 重新校验 user/info 后顺延。
+      //    refresh 是合并语义：只给变化字段，绝不带 type:"success"。
       async refresh(auth) {
         const meta = metadataOf(auth)
-        if (meta.source !== "desktop") return undefined
-        const uid = String(meta.bceAccountId ?? auth?.uid ?? "")
-        const profileId = String(meta.profileId ?? "")
-        if (!uid && !profileId) return undefined
-        const profiles = readDesktopProfiles()
-        const match = matchProfile(profiles, { uid, profileId })
-        if (!match) return undefined
-        const header = buildCookieHeader(match.cookies, CONSOLE_HOST)
-        const raw = String(auth?.access ?? "")
-        const old = raw.startsWith("cookie:") ? raw.slice("cookie:".length) : ""
-        if (!header || header === old) return undefined
-        return {
-          access: `cookie:${header}`,
-          refresh: "",
-          expires: Date.now() + DESKTOP_SESSION_TTL_MS,
-          accountId: match.displayName || auth?.accountId || "",
-          uid: uid || match.bceAccountId,
-          metadata: {
-            ...meta,
-            cookieHeader: header,
-            cookies: pickEssentialCookies(match.cookies),
-            bceAccountId: match.bceAccountId || uid,
-            displayName: match.displayName || meta.displayName || "",
-            profileId: match.profileId || profileId,
-            csrftoken: extractCsrfToken(match.cookies, CONSOLE_HOST) || meta.csrftoken || uid,
-          },
+        if (meta.source === "desktop") {
+          const uid = String(meta.bceAccountId ?? auth?.uid ?? "")
+          const profileId = String(meta.profileId ?? "")
+          if (!uid && !profileId) return undefined
+          const profiles = readDesktopProfiles()
+          const match = matchProfile(profiles, { uid, profileId })
+          if (!match) return undefined
+          const header = buildCookieHeader(match.cookies, CONSOLE_HOST)
+          const raw = String(auth?.access ?? "")
+          const old = raw.startsWith("cookie:") ? raw.slice("cookie:".length) : ""
+          if (!header || header === old) return undefined
+          return {
+            access: `cookie:${header}`,
+            refresh: "",
+            expires: Date.now() + DESKTOP_SESSION_TTL_MS,
+            accountId: match.displayName || auth?.accountId || "",
+            uid: uid || match.bceAccountId,
+            metadata: {
+              ...meta,
+              cookieHeader: header,
+              cookies: pickEssentialCookies(match.cookies),
+              bceAccountId: match.bceAccountId || uid,
+              displayName: match.displayName || meta.displayName || "",
+              profileId: match.profileId || profileId,
+              csrftoken: extractCsrfToken(match.cookies, CONSOLE_HOST) || meta.csrftoken || uid,
+            },
+          }
         }
+
+        // browser / manual：Cookie 可能仍然有效，不能只因 7 天经验 TTL 到了就丢账号。
+        const creds = credsOf(auth)
+        if (!creds.cookieHeader) return undefined
+        let dev = ""
+        try { dev = await deviceIdFor(creds) } catch { return undefined }
+        if (!dev) return undefined
+        let info
+        try {
+          info = await fetchUserInfo({
+            cookieHeader: creds.cookieHeader,
+            csrftoken: creds.csrftoken,
+            deviceId: dev,
+            fetchImpl: injectedFetch,
+          })
+        } catch (e) {
+          if (e?.signIn === "expired") {
+            throw Object.assign(new Error(`DuMate 登录已失效：${e?.message ?? e}`), { signIn: "expired" })
+          }
+          return undefined // 网络/5xx：保留旧登录态，宿主 30s 后重试
+        }
+        const nextUid = String(info?.result?.bceAccountId ?? "")
+        const oldUid = String(meta.bceAccountId ?? auth?.uid ?? "")
+        // Cookie 被换成另一个百度账号时，不能把 A 的账号记录接到 B 的 Cookie 上。
+        if (nextUid && oldUid && nextUid !== oldUid) return undefined
+        const header = String(info?.cookieHeader ?? "")
+        if (!header) return undefined
+        const csrf = String(info?.csrftoken ?? "") || creds.csrftoken
+        const fresh = { expires: Date.now() + BROWSER_SESSION_TTL_MS }
+        const metaNext = { ...meta }
+        if (header !== creds.cookieHeader) {
+          fresh.access = `cookie:${header}`
+          metaNext.cookieHeader = header
+          metaNext.cookies = pickEssentialCookies(parseCookieHeader(header))
+        }
+        if (csrf && csrf !== meta.csrftoken) metaNext.csrftoken = csrf
+        if (JSON.stringify(metaNext) !== JSON.stringify(meta)) fresh.metadata = metaNext
+        return fresh
       },
 
       // ④ 请求接管
@@ -405,6 +452,7 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
               ),
           }
         }
+        const limitKey = String(creds.uid || creds.bceAccountId || "")
         return {
           baseURL: GATEWAY_BASE,
           apiKey: "dumate",
@@ -415,8 +463,11 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
             deviceIdFor,
             accountId: creds.bceAccountId,
             getCreds: async () => credsOf(await getAuth()),
-            getOutputLimit: (model) => outputLimits.get(model),
-            slimBody: optionRaw("body_dedupe") !== false,
+            getOutputLimit: (model) => outputLimits.get(limitKey)?.get(model),
+            fetchImpl: injectedFetch,
+            // getter：loader 结果按账号缓存、选项变更不重跑 loader，传布尔会快照旧值，
+            // 运行时切换「请求体无损去重」不生效。每请求现读。
+            slimBody: () => optionRaw("body_dedupe") !== false,
           }),
         }
       },
@@ -436,6 +487,11 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
       async models(_provider, { auth } = {}) {
         const showAll = option("show_all_models")
         const fallback = snapshotModels()
+        // live 失败回退静态时挂 fellBack 标记，宿主才不当成真实 live 目录持久化/裁剪��
+        const fellBack = () => {
+          Object.defineProperty(fallback, Symbol.for("magpie.fellBack"), { value: true, enumerable: false, configurable: true })
+          return fallback
+        }
         if (!auth) return fallback
         const creds = credsOf(auth)
         if (!creds.cookieHeader) return fallback
@@ -443,13 +499,18 @@ export const DumateAuthPlugin = async (ctx = {}, _options) => {
         if (!dev) return fallback
         try {
           const bearer = await tokenManager.getBearer(creds)
-          const models = await loadModels({ bearer, deviceId: dev, accountId: creds.bceAccountId })
-          if (!models || !Object.keys(models).length) return fallback
-          outputLimits = new Map(Object.entries(models).map(([id, m]) => [id, m.limit?.output]))
-          return models
+          const models = await loadModels({ bearer, deviceId: dev, accountId: creds.bceAccountId, fetchImpl: injectedFetch })
+          if (!models || !Object.keys(models).length) return fellBack()
+          const catalog = showAll ? models : filterMainModels(models)
+          // 过滤后为空说明上游又改名/下线了主力 ID；退回静态快照，
+          // 而不��把全部 live 模型当成「默认主力」暴露出去。
+          if (!Object.keys(catalog).length) return fellBack()
+          const limitKey = String(creds.uid || creds.bceAccountId || "")
+          outputLimits.set(limitKey, new Map(Object.entries(catalog).map(([id, m]) => [id, m.limit?.output])))
+          return catalog
         } catch (e) {
           if (e?.signIn === "expired") throw e
-          return fallback
+          return fellBack()
         }
       },
     },

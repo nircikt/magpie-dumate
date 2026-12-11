@@ -63,7 +63,7 @@ export function createCheckin(deps) {
           const deviceId = (await deps.deviceIdFor(creds)) || deps.deviceId || ""
           const r = await runDailyTasks({
             api,
-            fetchImpl: fetch,
+            fetchImpl: deps.fetchImpl ?? fetch,
             creds,
             tokenManager: deps.tokenManager,
             deviceId,
@@ -82,7 +82,7 @@ export function createCheckin(deps) {
       if (deps.option("auto_draw") !== false) {
         try {
           const deviceId = (await deps.deviceIdFor(creds)) || deps.deviceId || ""
-          const r = await drawLoop({ api, fetchImpl: fetch, creds, deviceId })
+          const r = await drawLoop({ api, fetchImpl: deps.fetchImpl ?? fetch, creds, deviceId })
           if (r.error) {
             parts.push("抽奖失败")
           } else if (r.draws > 0) {

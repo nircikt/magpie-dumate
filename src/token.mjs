@@ -50,14 +50,20 @@ export function createTokenManager({ fetchImpl = fetch, deviceId, deviceIdFor, c
     const entry = {}
     const promise = (async () => {
       try {
-        let acquired
-        try {
-          acquired = await fetchToken(creds, CONSOLE_BASE)
-        } catch (e) {
-          const switchable = e?.network === true || e?.nonJson === true || Number(e?.status) >= 500
-          if (e?.signIn === "expired" || !switchable) throw e
-          acquired = await fetchToken(creds, WEB_BASES[0])
+        let acquired = null
+        let lastError = null
+        // 主站 → 两个备用 host：仅网络错误 / 非 JSON / 5xx 才切，业务拒绝不切。
+        for (const base of [CONSOLE_BASE, ...WEB_BASES]) {
+          try {
+            acquired = await fetchToken(creds, base)
+            break
+          } catch (e) {
+            const switchable = e?.network === true || e?.nonJson === true || Number(e?.status) >= 500
+            if (e?.signIn === "expired" || !switchable) throw e
+            lastError = e
+          }
         }
+        if (!acquired) throw lastError ?? new Error("token/get 所有 host 均不可用")
         cache.set(key, { token: acquired.token, expiresAt: acquired.expiresAt })
         return acquired.token
       } finally {

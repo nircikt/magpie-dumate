@@ -11,7 +11,9 @@ import {
 
 const TIMEOUT_MS = 15_000
 const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in/i
-const HTML_LOGIN = /登录|login|<!DOCTYPE|<html/i
+// 只认真正的登录页特征（passport/登录表单/明确登录文案）；普通 HTML/WAF/维护页
+// 含 "login" 一词不足以判会话失效，避免瞬态拦截把整账号打死。
+const HTML_LOGIN = /passport\.baidu|login\.bce|wappass|<form[^>]+(?:login|passwd|password)|请登录|重新登录|登录凭证已过期/i
 
 export function messageText(message) {
   if (message == null) return ""
@@ -61,7 +63,17 @@ export async function readConsoleResponse(res, url = "") {
       signIn: "expired",
     })
   }
-  const text = await res.text()
+  let text
+  try {
+    text = await res.text()
+  } catch (e) {
+    // body 读取错误（连接重置 / 15s signal 覆盖到 body 中���到期）也要进 apiError 信封，
+    // 否则裸 Error 无 status/code/signIn，调用方按形状分流失效。
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+      throw apiError(`console 响应正文读取超时：${url}`, { status: 504, code: "upstream_timeout", signIn: "kept", network: true })
+    }
+    throw apiError(`console 响应正文读取失败：${e?.message ?? e}`, { status: 0, code: "upstream_unavailable", signIn: "kept", network: true })
+  }
   let body
   try {
     body = text ? JSON.parse(text) : {}
@@ -113,7 +125,11 @@ export async function readConsoleResponse(res, url = "") {
       signIn: "expired",
     })
   }
-  if (body?.code !== 0 || body?.success === false) {
+  // 成功码归一：数值/字符串 0 或 200、success:true、或无 code 但�� result 都算成功，
+  // 避免把字符串成功码 / 省略 code 的正常响应当业务错误抛掉。
+  const c = Number(body?.code)
+  const okCode = c === 0 || c === 200 || body?.success === true || (body?.code === undefined && body?.result !== undefined)
+  if (!okCode || body?.success === false) {
     throw apiError(messageText(body?.message) || `console 业务错误 code=${body?.code}`, {
       status: 200,
       code: String(body?.code ?? "upstream_error"),
@@ -174,19 +190,36 @@ export function mergeSetCookies(cookieHeader, setCookies) {
     pairs.push([name, value])
   }
   for (const sc of setCookies ?? []) {
-    const first = String(sc).split(";")[0]
+    const parts = String(sc).split(";")
+    const first = parts[0]
     const eq = first.indexOf("=")
     if (eq <= 0) continue
     const name = first.slice(0, eq).trim()
     const value = first.slice(eq + 1).trim()
     if (!name) continue
+    // 删除语义：Max-Age<=0 或 Expires 已过期 → 移除该 cookie，别把有效会话覆盖成空。
+    let deleting = false
+    for (const attr of parts.slice(1)) {
+      const a = attr.trim().toLowerCase()
+      if (a.startsWith("max-age=")) {
+        const n = Number(a.slice(8))
+        if (Number.isFinite(n) && n <= 0) deleting = true
+      } else if (a.startsWith("expires=")) {
+        const t = Date.parse(attr.trim().slice(8))
+        if (Number.isFinite(t) && t <= Date.now()) deleting = true
+      }
+    }
+    if (deleting) {
+      if (index.has(name)) { pairs[index.get(name)] = null; index.delete(name) }
+      continue
+    }
     if (index.has(name)) pairs[index.get(name)] = [name, value]
     else {
       index.set(name, pairs.length)
       pairs.push([name, value])
     }
   }
-  return pairs.map(([k, v]) => `${k}=${v}`).join("; ")
+  return pairs.filter(Boolean).map(([k, v]) => `${k}=${v}`).join("; ")
 }
 
 /** 登录校验专用：GET /api/dumate/user/info；302 时合并 Set-Cookie 重试一次。 */
@@ -203,6 +236,11 @@ export async function fetchUserInfo({ cookieHeader, csrftoken, deviceId, base = 
         signal: AbortSignal.timeout(TIMEOUT_MS),
       })
     } catch (e) {
+      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+        throw apiError(`user/info 请求超时（${TIMEOUT_MS}ms）`, {
+          status: 504, code: "upstream_timeout", signIn: "kept", network: true,
+        })
+      }
       throw apiError(`user/info 网络错误：${e?.message ?? e}`, {
         status: 0, code: "upstream_unavailable", signIn: "kept", network: true,
       })

@@ -6,7 +6,8 @@
 // 失败不抛（best-effort）。非积分奖品（实物/月卡）只报告，不自动 claim（需要联系方式）。
 
 import { randomUUID } from "node:crypto"
-import { CONSOLE_BASE, CHANNEL, DUMATE_UA } from "./context.mjs"
+import { CONSOLE_BASE } from "./context.mjs"
+import { consoleHeaders } from "./console-api.mjs"
 
 const DRAW_STATUS = "/api/dumate/activity/growth-plan/draw/status"
 const DRAW_PATH = "/api/dumate/activity/growth-plan/draw"
@@ -16,7 +17,7 @@ const TIMEOUT_MS = 8_000
 const PRIZE_KEYWORD_RE = /月卡|会员|MacBook|AirPods|实物/i
 
 export function isNonPointsPrize({ prize_type, prize_name } = {}) {
-  const type = String(prize_type ?? "").trim()
+  const type = String(prize_type ?? "").trim().toUpperCase()
   if (type && type !== "POINTS") return true
   return PRIZE_KEYWORD_RE.test(String(prize_name ?? ""))
 }
@@ -33,20 +34,10 @@ export function prizeNoteOf(result) {
   return ""
 }
 
-/** draw 专用 POST（自组 console 头 + X-Bce-Request-Id）。 */
+/** draw 专用 POST（console ��准头 + X-Bce-Request-Id；头集合与 console-api 同源防漂移）。 */
 export async function consolePostRaw(fetchImpl, creds, deviceId, path, body, extraHeaders = {}) {
   const headers = {
-    "Cookie": String(creds.cookieHeader ?? ""),
-    "User-Agent": DUMATE_UA,
-    "Accept": "application/json",
-    "Content-Type": "application/json",
-    "X-Requested-With": "XMLHttpRequest",
-    "Origin": CONSOLE_BASE,
-    "Referer": `${CONSOLE_BASE}/`,
-    "X-Dumate-Client-Type": "desktop",
-    "dumate-version": "1.0.100",
-    ...(deviceId ? { "X-Dumate-Device-Id": String(deviceId) } : {}),
-    ...(creds.csrftoken ? { csrftoken: String(creds.csrftoken) } : {}),
+    ...consoleHeaders({ cookieHeader: String(creds.cookieHeader ?? ""), csrftoken: creds.csrftoken, deviceId }),
     ...extraHeaders,
   }
   const res = await fetchImpl(CONSOLE_BASE + path, {
@@ -63,20 +54,34 @@ export async function consolePostRaw(fetchImpl, creds, deviceId, path, body, ext
     e.signIn = "expired"
     throw e
   }
-  const text = await res.text()
+  let text
+  try {
+    text = await res.text()
+  } catch (e) {
+    // 正文读取失败也要带分类，否则 drawLoop 只拿到裸 Error，signIn 语义丢失。
+    const err = new Error(`上游正文读取失败：${e?.message ?? e}`)
+    err.status = 504
+    err.code = e?.name === "TimeoutError" || e?.name === "AbortError" ? "upstream_timeout" : "upstream_unavailable"
+    err.signIn = "kept"
+    throw err
+  }
   let j = null
   try { j = JSON.parse(text) } catch {}
   if (!j || typeof j !== "object") {
     const e = new Error(`上游返回非 JSON（HTTP ${res.status}）`)
     e.status = res.status
-    e.code = res.status === 401 || res.status === 403 ? "session_expired" : "upstream_error"
+    e.code = res.status === 401 ? "session_expired" : "upstream_error"
     e.signIn = e.code === "session_expired" ? "expired" : "kept"
     throw e
   }
-  if (j.code === 0 && j.success !== false) return j.result
+  // 与 console-api 同一套成功码归一：0/200/"0"/success:true/无 code 有 result。
+  const c = Number(j.code)
+  const okCode = c === 0 || c === 200 || j.success === true || (j.code === undefined && j.result !== undefined)
+  if (okCode && j.success !== false) return j.result
   const e = new Error(String(j.message || `上游业务错误 code ${j.code}`))
   e.status = res.status >= 400 ? res.status : 502
-  e.code = /登录凭证已过期|请重新登录|not\s+logged\s+in/i.test(e.message) ? "session_expired" : "upstream_error"
+  // HTTP 401 一律会话失效；其余按文案判定（403 多为 WAF 瞬态，不杀账号）。
+  e.code = res.status === 401 || /登录凭证已过期|请重新登录|not\s+logged\s+in/i.test(e.message) ? "session_expired" : "upstream_error"
   e.signIn = e.code === "session_expired" ? "expired" : "kept"
   throw e
 }

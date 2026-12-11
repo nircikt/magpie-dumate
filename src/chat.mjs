@@ -7,7 +7,19 @@
 // 体改写：max_tokens 默认钳 32768（调用方更小值保留）；stream 确保 include_usage；
 //   纯工具 assistant 轮 content:null；远程 http(s) 图片本机下载转 data URI。
 
-import { randomUUID, randomBytes } from "node:crypto"
+import { createHash, randomUUID, randomBytes } from "node:crypto"
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   GATEWAY_BASE,
   CHAT_UA,
@@ -51,54 +63,71 @@ const UPSTREAM_TIMEOUT_MS = envNum("MAGPIE_DUMATE_UPSTREAM_TIMEOUT_MS", 45_000)
 // 永远不吐 → 客户端挂死到 70–90s。这里在 body 流上做空闲检测：超过 BODY_IDLE_MS
 // 没有任何真实 data 事件就注入一条报错 SSE 并关闭流，客户端立即拿到结果、队列前进。
 const BODY_IDLE_MS = envNum("MAGPIE_DUMATE_BODY_IDLE_MS", 45_000)
+// 错误体（429/403/400）读取上限：首字节超时只覆盖请求/响应头，200 JSON 有独立空闲看门狗，
+// 但错误体的读取发生在这些路径之外 —— 上游回错误状态后把 body 挂住不吐，无上限读取会
+// 让请求永久挂死。错误体通常 <1KB，10s 上限足够；超时即取消读取放行队列。
+const ERROR_BODY_MS = envNum("MAGPIE_DUMATE_ERROR_BODY_MS", 10_000)
+// 错误体体积上限：防上游回超大错误体把内存读爆（错误体通常 <1KB）。
+const MAX_ERROR_BODY_BYTES = 64 * 1024
 
-/** 包装 Response.body：SSE 长时间只有 keepalive、无真实 data 时断开。 */
+/** 包装 Response.body：SSE 长时间只有 keepalive、无真实 data 时断开。
+ *  只套 text/event-stream 的 2xx；JSON/二进制原样交回（JSON 另走归一化）。
+ *  pull 驱动泵：客户端要一块才读一块，保留背压，不提前贪婪抽干上游。 */
 function withBodyIdleTimeout(res, idleMs) {
   if (!(idleMs > 0) || !res?.body?.getReader) return res
-  // 错误响应（429/403/5xx）不套空闲等待：其 body 是短 JSON、应立即结束。
-  // 只有 2xx 的 SSE 流才需要 keepalive 空闲检测。
   if (res.status < 200 || res.status >= 300) return res
+  const ct = String(res.headers.get("content-type") ?? "").toLowerCase()
+  if (!ct.includes("text/event-stream")) return res
   const reader = res.body.getReader()
   const enc = new TextEncoder()
   const dec = new TextDecoder()
+  let timer = null
+  let done = false
+  let timedOut = false
+  let tail = "" // 跨分块残留：防止 "data:" 被 TCP 劈成两半导致误判无正文
+  const errFrame = () => enc.encode(
+    `data: ${JSON.stringify({ error: { message: `DuMate 上游 ${Math.round(idleMs / 1000)} 秒无正文响应（多为账号限流挂起），已断开`, type: "upstream_timeout" } })}\n\n`
+  )
+  const arm = () => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      if (done) return
+      timedOut = true
+      try { reader.cancel()?.catch?.(() => {}) } catch {}
+    }, idleMs)
+  }
   const stream = new ReadableStream({
-    async start(controller) {
-      let timer = null
-      let done = false
-      // 计时从 start 起算：只有「真实 data」到达才重置。纯 keepalive 注释帧
-      // 不续期，否则 DuMate 限流时每 30ms 一个心跳会让超时永远不触发。
-      const arm = () => {
-        if (timer) clearTimeout(timer)
-        timer = setTimeout(() => {
-          if (done) return
-          done = true
-          try {
-            controller.enqueue(enc.encode(
-              `data: ${JSON.stringify({ error: { message: `DuMate 上游 ${Math.round(idleMs / 1000)} 秒无正文响应（多为账号限流挂起），已断开`, type: "upstream_timeout" } })}\n\n`
-            ))
-            controller.close()
-          } catch {}
-          try { reader.cancel() } catch {}
-        }, idleMs)
-      }
-      arm()
+    start() { arm() },
+    async pull(controller) {
+      if (done) { try { controller.close() } catch {} return }
+      let chunk
       try {
-        while (!done) {
-          const { done: eof, value } = await reader.read()
-          if (eof) break
-          // 真实内容 = 出现 "data:" 行（SSE）；纯 keepalive/空白不续期超时。
-          const text = dec.decode(value, { stream: true })
-          if (/(^|\n)data:/.test(text)) arm()
-          if (!done) controller.enqueue(value)
-        }
+        chunk = await reader.read()
       } catch {
-        // 客户端断开或上游异常：收尾即可
+        done = true
+        if (timer) clearTimeout(timer)
+        if (timedOut) { try { controller.enqueue(errFrame()) } catch {} }
+        try { controller.close() } catch {}
+        return
       }
-      if (timer) clearTimeout(timer)
-      if (!done) { try { controller.close() } catch {} }
+      if (chunk.done) {
+        done = true
+        if (timer) clearTimeout(timer)
+        if (timedOut) { try { controller.enqueue(errFrame()) } catch {} }
+        try { controller.close() } catch {}
+        return
+      }
+      const text = tail + dec.decode(chunk.value, { stream: true })
+      tail = text.slice(-6)
+      // 真实内容 = 出现 "data:" 行（SSE）；纯 keepalive/空白不续期超时。
+      if (/(^|\n)data:/.test(text)) arm()
+      controller.enqueue(chunk.value)
     },
     cancel(reason) {
-      try { reader.cancel(reason) } catch {}
+      done = true
+      if (timer) clearTimeout(timer)
+      // 源 reader 已 error 时 cancel() 返回拒绝 Promise（不是同步抛），不接住变 unhandledRejection 崩宿主。
+      try { reader.cancel(reason)?.catch?.(() => {}) } catch {}
     },
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers: res.headers })
@@ -110,7 +139,7 @@ const gates = (globalThis.__magpieDumateGates ??= new Map())
 function gateFor(key) {
   let g = gates.get(key)
   if (!g) {
-    g = { tail: Promise.resolve(), lastStart: 0, interval: BASE_INTERVAL_MS, okStreak: 0 }
+    g = { tail: Promise.resolve(), lastStart: 0, interval: BASE_INTERVAL_MS, okStreak: 0, updatedAt: 0 }
     gates.set(key, g)
   }
   return g
@@ -136,6 +165,193 @@ function abortableSleep(ms, signal) {
   })
 }
 
+// ── 跨进程闸门（2026-12-10 0.3.9）────────────────────────────────────────
+// globalThis 只覆盖同一 magpie-bun.exe 进程；实测网关 / GUI / 后台任务会各起
+// 一个 host，三个进程各自按 10s 排队，叠在一起仍是并发 burst。这里用
+// `%TEMP%\magpie-dumate-gates\<sha256(account)>.json` 共享 lastStart/interval，
+// 再用 `.lock` 原子文件把「读状态 → 抢发起时间 → 写状态」做成跨进程临界区。
+// 锁只覆盖毫秒级的状态读写，不覆盖网络请求；进程崩溃留下的锁按 mtime/PID 判死。
+const GATE_DIR = process.env.MAGPIE_DUMATE_GATE_DIR || join(tmpdir(), "magpie-dumate-gates")
+const GATE_FILE_ENABLED = process.env.MAGPIE_DUMATE_GATE_FILE !== "0"
+const GATE_LOCK_STALE_MS = Math.max(1000, envNum("MAGPIE_DUMATE_GATE_LOCK_STALE_MS", 5000))
+
+function gatePaths(key) {
+  const hash = createHash("sha256").update(String(key)).digest("hex").slice(0, 16)
+  return {
+    state: join(GATE_DIR, `${hash}.json`),
+    lock: join(GATE_DIR, `${hash}.lock`),
+  }
+}
+
+const isTransientFs = (e) => ["EPERM", "EACCES", "EBUSY", "EMFILE", "ENFILE"].includes(e?.code)
+
+function readSharedGate(key) {
+  if (!GATE_FILE_ENABLED) return null
+  try {
+    const raw = readFileSync(gatePaths(key).state, "utf8")
+    const st = JSON.parse(raw)
+    if (!st || typeof st !== "object") return null
+    return {
+      lastStart: Number.isFinite(Number(st.lastStart)) ? Number(st.lastStart) : 0,
+      interval: Number.isFinite(Number(st.interval)) ? Number(st.interval) : 0,
+      okStreak: Number.isFinite(Number(st.okStreak)) ? Number(st.okStreak) : 0,
+      updatedAt: Number.isFinite(Number(st.updatedAt)) ? Number(st.updatedAt) : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+async function writeSharedGate(key, state) {
+  if (!GATE_FILE_ENABLED) return
+  const { state: path } = gatePaths(key)
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      mkdirSync(GATE_DIR, { recursive: true })
+      writeFileSync(tmp, JSON.stringify(state))
+      renameSync(tmp, path)
+      return
+    } catch (e) {
+      try { unlinkSync(tmp) } catch {}
+      if (isTransientFs(e) && attempt < 2) {
+        await abortableSleep(30 + Math.floor(Math.random() * 30), null)
+        continue
+      }
+      // 状态文件只是跨进程优化；写失败时退回进程内闸门，不影响请求。
+      return
+    }
+  }
+}
+
+function lockIsStale(path) {
+  try {
+    const st = statSync(path)
+    if (Date.now() - st.mtimeMs > GATE_LOCK_STALE_MS) return true
+    const raw = readFileSync(path, "utf8")
+    const pid = Number(JSON.parse(raw)?.pid)
+    if (!Number.isFinite(pid) || pid <= 0) return true
+    try {
+      process.kill(pid, 0)
+      return false
+    } catch (e) {
+      return e?.code === "ESRCH"
+    }
+  } catch {
+    return true
+  }
+}
+
+async function acquireFileLock(key, signal) {
+  if (!GATE_FILE_ENABLED) return () => {}
+  try { mkdirSync(GATE_DIR, { recursive: true }) } catch {}
+  const { lock } = gatePaths(key)
+  const token = randomUUID()
+  let transientAttempts = 0
+  for (;;) {
+    if (signal?.aborted) throw abortError()
+    try {
+      const fd = openSync(lock, "wx")
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token }))
+      } catch (e) {
+        try { unlinkSync(lock) } catch {}
+        throw e
+      } finally {
+        closeSync(fd)
+      }
+      return async () => {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            const cur = JSON.parse(readFileSync(lock, "utf8"))
+            if (cur?.token === token) unlinkSync(lock)
+            return
+          } catch (e) {
+            if (isTransientFs(e) && attempt < 2) {
+              await abortableSleep(30 + Math.floor(Math.random() * 30), null)
+              continue
+            }
+            return
+          }
+        }
+      }
+    } catch (e) {
+      if (e?.code === "EEXIST") {
+        if (lockIsStale(lock)) {
+          try { unlinkSync(lock) } catch {}
+          continue
+        }
+        await abortableSleep(40 + Math.floor(Math.random() * 40), signal)
+        continue
+      }
+      if (isTransientFs(e) && transientAttempts < 3) {
+        transientAttempts += 1
+        await abortableSleep(40 + Math.floor(Math.random() * 40), signal)
+        continue
+      }
+      // 本地磁盘/AV 问题不能把聊天请求打成失败；退回进程内闸门。
+      return () => {}
+    }
+  }
+}
+
+/** 在跨进程临界区里预约下一次发起时间；返回还需等待多久。 */
+async function reserveStart(key, g, signal) {
+  const release = await acquireFileLock(key, signal)
+  try {
+    const shared = readSharedGate(key)
+    if (shared) {
+      if (shared.lastStart > g.lastStart) g.lastStart = shared.lastStart
+      if (shared.updatedAt >= g.updatedAt && shared.interval > 0) {
+        g.interval = shared.interval
+        g.okStreak = shared.okStreak
+        g.updatedAt = shared.updatedAt
+      } else if (shared.interval > g.interval) {
+        g.interval = shared.interval
+      }
+    }
+    const wait = g.lastStart > 0 ? g.interval - (Date.now() - g.lastStart) : 0
+    if (wait > 0) return { wait, release }
+    g.lastStart = Date.now()
+    g.updatedAt = g.lastStart
+    await writeSharedGate(key, { lastStart: g.lastStart, interval: g.interval, okStreak: g.okStreak, updatedAt: g.updatedAt })
+    return { wait: 0, release }
+  } catch (e) {
+    await release()
+    throw e
+  }
+}
+
+async function persistGate(key, g) {
+  if (!GATE_FILE_ENABLED) return
+  let release
+  try {
+    release = await acquireFileLock(key, null)
+  } catch {
+    // 锁不可用时仍尽力落盘；不能因为状态文件问题把已成功的请求变成失��。
+    await writeSharedGate(key, { lastStart: g.lastStart, interval: g.interval, okStreak: g.okStreak, updatedAt: Date.now() })
+    return
+  }
+  try {
+    const shared = readSharedGate(key)
+    if (shared) {
+      if (shared.lastStart > g.lastStart) g.lastStart = shared.lastStart
+      if (shared.updatedAt > g.updatedAt && shared.interval > 0) {
+        // 另一个进程可能刚把 429 退避抬高；成功回落不能把它覆盖掉。
+        g.interval = shared.interval
+        g.okStreak = shared.okStreak
+        g.updatedAt = shared.updatedAt
+      } else if (shared.interval > g.interval) {
+        g.interval = shared.interval
+      }
+    }
+    g.updatedAt = Date.now()
+    await writeSharedGate(key, { lastStart: g.lastStart, interval: g.interval, okStreak: g.okStreak, updatedAt: g.updatedAt })
+  } finally {
+    await release()
+  }
+}
+
 function retryAfterMs(res) {
   const h = res?.headers?.get?.("retry-after")
   if (!h) return 0
@@ -147,25 +363,31 @@ function retryAfterMs(res) {
 
 /**
  * 同一账号串行 + 自适应最小发起间隔；失败/429 也占一个间隔。
+ * 跨进程：发起时间与退避间隔写入共享状态，多个 magpie-bun.exe 也不会同时打。
  * 客户端取消（signal abort）时立即退出，绝不把已取消的请求发上游。
  */
 function throughGate(key, fn, signal) {
   const g = gateFor(key)
   const run = g.tail.then(async () => {
-    const wait = g.lastStart > 0 ? g.interval - (Date.now() - g.lastStart) : 0
-    if (wait > 0) await abortableSleep(wait, signal)
+    for (;;) {
+      const r = await reserveStart(key, g, signal)
+      await r.release()
+      if (r.wait <= 0) break
+      await abortableSleep(r.wait, signal)
+    }
     if (signal?.aborted) throw abortError()
-    g.lastStart = Date.now()
     const res = await fn()
     if (res?.status === 429) {
       g.interval = Math.min(BACKOFF_CAP_MS, Math.max(BACKOFF_FLOOR_MS, retryAfterMs(res), g.interval * 2))
       g.okStreak = 0
-    } else if (res && res.status < 500) {
+      await persistGate(key, g)
+    } else if (res && res.status >= 200 && res.status < 300) {
       g.okStreak += 1
       if (g.okStreak >= 3 && g.interval > BASE_INTERVAL_MS) {
         g.interval = Math.max(BASE_INTERVAL_MS, Math.floor(g.interval / 2))
         g.okStreak = 0
       }
+      await persistGate(key, g)
     }
     return res
   })
@@ -178,9 +400,15 @@ export function _throttleState() {
   return {
     baseIntervalMs: BASE_INTERVAL_MS,
     backoffFloorMs: BACKOFF_FLOOR_MS,
+    gateDir: GATE_FILE_ENABLED ? GATE_DIR : "",
     keys: [...gates.keys()],
     perKey: Object.fromEntries([...gates.entries()].map(([k, g]) => [k, { interval: g.interval, lastStart: g.lastStart }])),
   }
+}
+
+/** 测试用：共享状态/锁文件路径。 */
+export function _gatePaths(key) {
+  return gatePaths(key)
 }
 const CHAT_LOGIN_BROKEN = /登录凭证已过期|请重新登录|not\s+logged\s+in|未登录|会话已?失效|session\s+(?:expired|invalid)/i
 
@@ -190,22 +418,47 @@ const OWNED_HEADERS = [
 ]
 
 export async function inlineRemoteImage(url, fetchImpl = fetch) {
+  const ctl = new AbortController()
+  // 内部看门狗：宿主 fetchImpl 可能吞 AbortSignal，不能只靠 signal，否则进闸门前永久挂起。
+  let timer
+  const timeout = new Promise((_r, rej) => { timer = setTimeout(() => { try { ctl.abort() } catch {}; rej(new Error("image timeout")) }, IMAGE_FETCH_TIMEOUT_MS) })
   try {
-    const res = await fetchImpl(url, {
-      headers: { "User-Agent": DUMATE_UA },
-      redirect: "follow",
-      signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
-    })
-    if (!res.ok) return null
+    const res = await Promise.race([
+      fetchImpl(url, {
+        headers: { "User-Agent": DUMATE_UA },
+        redirect: "follow",
+        signal: ctl.signal,
+      }),
+      timeout,
+    ])
+    if (!res.ok) { cancelBody(res); return null }
     const mime = String(res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase()
-    if (!mime.startsWith("image/")) return null
+    if (!mime.startsWith("image/")) { cancelBody(res); return null }
     const declared = Number(res.headers.get("content-length") ?? 0)
-    if (declared > IMAGE_INLINE_LIMIT) return null
-    const buf = Buffer.from(await res.arrayBuffer())
-    if (!buf.length || buf.length > IMAGE_INLINE_LIMIT) return null
+    if (declared > IMAGE_INLINE_LIMIT) { cancelBody(res); return null }
+    // 流式累计读取，超 10MiB 立即 abort，避免 content-length 谎报时缓冲数百 MB。
+    const reader = res.body?.getReader?.()
+    if (!reader) {
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (!buf.length || buf.length > IMAGE_INLINE_LIMIT) return null
+      return `data:${mime};base64,${buf.toString("base64")}`
+    }
+    const chunks = []
+    let total = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > IMAGE_INLINE_LIMIT) { try { reader.cancel()?.catch?.(() => {}) } catch {} return null }
+      chunks.push(value)
+    }
+    if (!total) return null
+    const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)))
     return `data:${mime};base64,${buf.toString("base64")}`
   } catch {
     return null
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -222,7 +475,8 @@ export async function rewriteChatBody(bodyText, { getOutputLimit, fetchImpl = fe
   let changed = false
 
   // ① max_tokens：默认钳 32768，不超模型 output 上限；调用方更小值保留
-  const modelCap = Number(getOutputLimit?.(body.model))
+  let modelCap
+  try { modelCap = Number(getOutputLimit?.(body.model)) } catch { modelCap = NaN }
   const cap = Number.isSafeInteger(modelCap) && modelCap > 0
     ? Math.min(DEFAULT_MAX_TOKENS, modelCap)
     : DEFAULT_MAX_TOKENS
@@ -267,13 +521,115 @@ export async function rewriteChatBody(bodyText, { getOutputLimit, fetchImpl = fe
   return { text: changed ? JSON.stringify(body) : bodyText, changed }
 }
 
+/** 安全取消响应 body：locked/disturbed 时 cancel() 返回拒绝 Promise（不是同步抛），
+ *  必须接住，否则变 unhandledRejection 崩宿主。 */
+function cancelBody(res) {
+  try {
+    const p = res?.body?.cancel()
+    if (p && typeof p.catch === "function") p.catch(() => {})
+  } catch {}
+}
+
+/** 带上限读错误体文本：上游回错误状态后挂住 body 时，无上限 await 会让请求永久挂死。
+ *  reader 直读（不 tee），超时/超限/失败立即 cancel 释放连接；成功读完正常返回。
+ *  ms<=0 表示不限时（与 UPSTREAM_TIMEOUT_MS / BODY_IDLE_MS 的 0=禁用语义一致）；
+ *  体积上限 64KB 防上游回超大错误体把内存读爆（错误体通常 <1KB，匹配关键词前 64KB 足够）。
+ *  @returns {Promise<string|null>} 读不到（超时/无 body）返回 null；超限返回已读部分。 */
+async function errorBodyText(res, ms = ERROR_BODY_MS) {
+  const reader = res?.body?.getReader?.()
+  if (!reader) return null
+  const dec = new TextDecoder()
+  const chunks = []
+  let total = 0
+  let timer
+  let timedOut = false
+  const timeout = ms > 0 ? new Promise((_r, rej) => {
+    timer = setTimeout(() => { timedOut = true; rej(new Error("error body timeout")) }, ms)
+  }) : null
+  try {
+    for (;;) {
+      const { done, value } = timeout ? await Promise.race([reader.read(), timeout]) : await reader.read()
+      if (done) break
+      const remaining = MAX_ERROR_BODY_BYTES - total
+      if (value.byteLength > remaining) {
+        // 单块就超预算：只留剩余额度，立即截断取消，避免整块大 body 进内存。
+        if (remaining > 0) chunks.push(value.subarray(0, remaining))
+        timedOut = true
+        break
+      }
+      chunks.push(value)
+      total += value.byteLength
+      if (total >= MAX_ERROR_BODY_BYTES) { timedOut = true; break }
+    }
+    return dec.decode(Buffer.concat(chunks.map((c) => Buffer.from(c))))
+  } catch {
+    return null
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (timedOut) { try { reader.cancel()?.catch?.(() => {}) } catch {} }
+  }
+}
+
 /** 403 里明确登录失效文案才补 signIn expired（模型级 403 不杀账号）。 */
 async function mark403LoginBroken(res) {
   if (res.status !== 403) return res
+  // clone 后带上限读：读不到（挂住/超时）保守按未失效处理，原 body 不消费。
   let text = ""
-  try { text = await res.clone().text() } catch { return res }
+  try { text = (await errorBodyText(res.clone())) ?? "" } catch { return res }
+  if (!text) return res
   if (!CHAT_LOGIN_BROKEN.test(text)) return res
   return withSignIn(res, "expired")
+}
+
+/** 429 归一：命中 creditWords+brokeWords 防宿主重试风暴，并透传 Retry-After。
+ *  首路与 401/403 重试路共用，避免重试撞 429 时原样直透触发指数重试挂死。 */
+async function normalize429(res) {
+  let detail = ""
+  // 原响应确定丢弃（返回新造 errorResponse）：直接读原 body 而非 clone，
+  // 读完即释放连接，也不留 tee 双份缓冲。带上限，挂住即取消放行队列。
+  const text = await errorBodyText(res)
+  if (text == null) cancelBody(res)
+  else {
+    try {
+      const j = JSON.parse(text)
+      detail = String(j?.error?.message ?? j?.message ?? "").slice(0, 120)
+    } catch {}
+  }
+  const retryAfter = res.headers.get("retry-after")
+  return errorResponse(
+    `百度搭子 DuMate: 账号额度/余额不足，已被限流（user_rate_limit_exceeded）${detail ? `：${detail}` : "，请稍后再试"}`,
+    429,
+    CODES.rateLimited,
+    { signIn: "kept", extraHeaders: retryAfter ? { "retry-after": retryAfter } : undefined },
+  )
+}
+
+/** 200 + JSON（非 SSE）必须解 body 归一业务码：stream 请求回 JSON 错误信封是常态，
+ *  只看状态码会把错误当成功流透传（契约 A1）。读 body 带空闲超时，挂死即断开。 */
+async function normalizeJsonResponse(res, ctl, idleMs) {
+  let text
+  try {
+    const read = res.text()
+    if (idleMs > 0) {
+      let t
+      const timeout = new Promise((_r, rej) => { t = setTimeout(() => { try { ctl?.abort() } catch {}; rej(new Error("upstream timeout")) }, idleMs) })
+      text = await Promise.race([read, timeout]).finally(() => clearTimeout(t))
+    } else {
+      text = await read
+    }
+  } catch {
+    return errorResponse("DuMate 上游响应正文读取超时/中断", 504, CODES.upstreamTimeout, { signIn: "kept" })
+  }
+  let parsed
+  try { parsed = JSON.parse(text) } catch { return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers }) }
+  const err = parsed?.error
+  if (err && (err.message || err.code || err.type)) {
+    const msg = String(err.message ?? err.code ?? "上游返回错误")
+    const status = Number(err.status ?? err.code)
+    const httpStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502
+    return errorResponse(`DuMate 上游错误：${msg}`, httpStatus, CODES.upstreamError, { signIn: "kept" })
+  }
+  return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
 }
 
 export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, fetchImpl = fetch, getOutputLimit, deviceIdFor, slimBody = false } = {}) {
@@ -308,7 +664,11 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     }
 
     let body = init?.body
-    if (body === undefined && req) body = await req.text()
+    if (body === undefined && req) {
+      try { body = await req.text() } catch (e) {
+        return errorResponse(`DuMate 读取请求体失败：${e?.message ?? e}`, 400, CODES.invalidRequest, { signIn: "kept" })
+      }
+    }
     let finalBody = body
     let bodyChanged = false
     let droppedTools = []
@@ -319,7 +679,9 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
       // 无损瘦身（可选）：只折叠可证明重复的消息字节，不丢信息。
       // DuMate 按 token 计费且网关无会话记忆 —— 长会话每轮重发全部历史，
       // 这里最多省掉「同一份内容发了多遍」的重复部分。
-      if (slimBody) {
+      // slimBody 可为 getter（运行时现读开关）或布尔。
+      const slimOn = typeof slimBody === "function" ? slimBody() : slimBody
+      if (slimOn) {
         const slimmed = slimChatBody(finalBody)
         if (slimmed !== null) {
           finalBody = slimmed
@@ -328,7 +690,12 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
       }
       // 修会让 DuMate 网关 400 的形状：tools[].function.parameters.type 必须是 "object"、
       // tool_calls[].function.arguments 必须是字符串、空 tools 数组要删掉。
-      const fixed = fixChatBody(finalBody)
+      let fixed
+      try {
+        fixed = fixChatBody(finalBody)
+      } catch {
+        fixed = { changed: false, text: finalBody, dropped: [] }
+      }
       if (fixed.changed) {
         finalBody = fixed.text
         bodyChanged = true
@@ -349,7 +716,12 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
       return errorResponse(`DuMate 换取网关 token 失败：${msg}`, 502, CODES.upstreamError, { signIn: "kept" })
     }
 
-    const headers = new Headers(init?.headers ?? req?.headers ?? {})
+    let headers
+    try {
+      headers = new Headers(init?.headers ?? req?.headers ?? {})
+    } catch (e) {
+      return errorResponse(`DuMate 非法请求头：${e?.message ?? e}`, 400, CODES.invalidRequest, { signIn: "kept" })
+    }
     for (const k of OWNED_HEADERS) headers.delete(k)
     if (bodyChanged) {
       headers.delete("content-length")
@@ -364,14 +736,7 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     }
     if (device) headers.set("X-Dumate-Device-Id", device)
     headers.set("X-Dumate-Prd-Source", "personal")
-    const requestId = randomUUID()
-    headers.set("X-Dumate-Request-Id", requestId)
     const sessionId = headers.get("x-dumate-session-id") ?? ""
-    const baggage = [`dumate.request_id=${requestId}`]
-    if (sessionId) baggage.push(`dumate.session_id=${sessionId}`)
-    if (account) baggage.push(`dumate.uid=${account}`)
-    headers.set("Baggage", baggage.join(","))
-    headers.set("Traceparent", `00-${randomBytes(16).toString("hex")}-${randomBytes(8).toString("hex")}-01`)
 
     if (droppedTools.length) {
       // 无法修的 tool 已丢弃，否则整条请求会被网关 400 掉
@@ -384,6 +749,15 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
     const requestSignal = init?.signal ?? req?.signal
     const forward = (authBearer) => {
       headers.set("Authorization", `Bearer ${authBearer}`)
+      // 每次尝试（含 401/403 重试）重新生成追踪三元组：复用同一 request-id/traceparent
+      // 会让上游把重试当成重复请求去重或串到同一条 trace 上。
+      const requestId = randomUUID()
+      headers.set("X-Dumate-Request-Id", requestId)
+      const baggage = [`dumate.request_id=${requestId}`]
+      if (sessionId) baggage.push(`dumate.session_id=${sessionId}`)
+      if (account) baggage.push(`dumate.uid=${account}`)
+      headers.set("Baggage", baggage.join(","))
+      headers.set("Traceparent", `00-${randomBytes(16).toString("hex")}-${randomBytes(8).toString("hex")}-01`)
       const send = async () => {
         // 首字节超时（双保险）：
         // 1) AbortController —— 宿主 fetchImpl 若支持 signal 就真正断开 socket；
@@ -392,7 +766,10 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
         //    队列必前进；未决的上游请求变成僵尸自然结束（失败不扣费）。
         const ctl = new AbortController()
         const onAbort = () => ctl.abort(requestSignal?.reason)
+        // 闸门检查后、挂监听前到达的取消也要接住，避免照发上游。
+        if (requestSignal?.aborted) ctl.abort(requestSignal.reason)
         requestSignal?.addEventListener?.("abort", onAbort, { once: true })
+        const cleanup = () => requestSignal?.removeEventListener?.("abort", onAbort)
         const p = fetchImpl(url.toString(), {
           method: init?.method ?? req?.method ?? "POST",
           headers,
@@ -400,26 +777,39 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
           signal: ctl.signal,
           redirect: "error",
         })
-        if (!(UPSTREAM_TIMEOUT_MS > 0)) return p
+        let raced = false
         let timer
-        const timeoutPromise = new Promise((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error("upstream timeout")), UPSTREAM_TIMEOUT_MS)
-        })
-        // header 一到就清 header 定时器；随后用 body 空闲超时兜住「200 头 + keepalive 无正文」的挂死。
-        const guarded = p.then((r) => withBodyIdleTimeout(r, BODY_IDLE_MS)).finally(() => clearTimeout(timer))
+        // header 一到就清 header ��时器；SSE 用 body 空闲看门狗，JSON 解 body 归一业务码。
+        const guarded = p.then(async (r) => {
+          if (raced) { cancelBody(r); return r } // 迟到响应不再抽读成僵尸泵
+          const ct = String(r.headers.get("content-type") ?? "").toLowerCase()
+          if (r.status >= 200 && r.status < 300 && !ct.includes("text/event-stream")) {
+            return normalizeJsonResponse(r, ctl, BODY_IDLE_MS)
+          }
+          return withBodyIdleTimeout(r, BODY_IDLE_MS)
+        }).finally(() => { clearTimeout(timer); cleanup() })
         guarded.catch(() => {}) // 超时已返回后僵尸请求才失败时，不当 unhandledRejection
+        if (!(UPSTREAM_TIMEOUT_MS > 0)) return guarded
+        const timeoutPromise = new Promise((_resolve, reject) => {
+          timer = setTimeout(() => {
+            raced = true
+            try { ctl.abort() } catch {} // 真正断开底层 fetch，别让第一次请求继续在上游跑
+            reject(new Error("upstream timeout"))
+          }, UPSTREAM_TIMEOUT_MS)
+        })
         return Promise.race([guarded, timeoutPromise])
       }
       // 同一账号全进程串行 + 自适应发起间隔（基础默认 10s，429 后退避）。
       return throughGate(throttleKey, send, requestSignal)
     }
 
-    let res
-    try {
-      res = await forward(bearer)
-    } catch (e) {
+    // 统一错误分类：用户取消 499（不当失败），真超时 504，网络 503，均 kept。
+    const classifyFetchError = (e) => {
       const msg = String(e?.message ?? e)
-      if (/upstream timeout/.test(msg)) {
+      if (e?.name === "AbortError") {
+        return errorResponse("DuMate 请求已被客户端取消", 499, CODES.clientClosed, { signIn: "kept" })
+      }
+      if (/upstream timeout/.test(msg) || e?.name === "TimeoutError") {
         return errorResponse(
           `DuMate 上游 ${Math.round(UPSTREAM_TIMEOUT_MS / 1000)} 秒未响应（多为账号被限流挂住），已断开让队列继续`,
           504,
@@ -427,59 +817,80 @@ export function createChatFetch({ tokenManager, deviceId, accountId, getCreds, f
           { signIn: "kept" },
         )
       }
-      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
-        return errorResponse(`DuMate 网关等待超时：${msg}`, 504, CODES.upstreamTimeout, { signIn: "kept" })
-      }
       return errorResponse(`DuMate 网关网络错误：${msg}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
     }
-
-    // 网关 429：magpie 对判为 fail=rate 的 429 会指数退避自动重试
-    // （again=1000/2000/4000），DuMate 体验版重试只会再次撞限流、并把第二次连接
-    // 挂到 48s → 客户端挂死到超时（实测 2026-12-08）。
-    // magpie 源码 internal/gateway/routing.go failure()：429 若 creditWords 且
-    // brokeWords 都匹配则判 failCredit（不重试），否则兜底 failRate（重试）。
-    // brokeWords 含「余额不足」；creditWords 含「余额」。DuMate 体验版积分已用
-    // 97%+ 触发 user_rate_limit_exceeded，用「账号额度/余额不足」如实描述了不可
-    // 在当前窗口内重试的状态，命中最贴近的两个正则 → 网关立即透传、不挂死。
-    if (res.status === 429) {
-      let detail = ""
-      try {
-        const j = await res.clone().json()
-        detail = String(j?.error?.message ?? j?.message ?? "").slice(0, 120)
-      } catch {}
-      return errorResponse(
-        `百度搭子 DuMate: 账号额度/余额不足，已被限流（user_rate_limit_exceeded）${detail ? `：${detail}` : "，请稍后再试"}`,
-        429,
-        CODES.rateLimited,
-        { signIn: "kept" },
-      )
+    // 重试结果与首路共用同一套 429/403 后处理，避免重试撞 429 原样直透触发重试风暴。
+    const finalizeRetry = async (retried) => {
+      if (retried.status === 429) return normalize429(retried)
+      if (retried.status === 401) return withSignIn(retried, "expired")
+      if (retried.status === 403) return mark403LoginBroken(retried)
+      return retried
     }
+
+    let res
+    try {
+      res = await forward(bearer)
+    } catch (e) {
+      return classifyFetchError(e)
+    }
+
+    // 网关 429：命中 creditWords+brokeWords 防宿主指数重试挂死（详见 normalize429）。
+    if (res.status === 429) return normalize429(res)
     // 网关 401：清缓存 + 换新 token 重试一次
     if (res.status === 401) {
       tokenManager.invalidate(c)
+      let fresh
       try {
-        const fresh = await tokenManager.getBearer(c)
-        const retried = await forward(fresh)
-        if (retried.status === 401) return withSignIn(retried, "expired")
-        return retried.status === 403 ? mark403LoginBroken(retried) : retried
-      } catch {
-        return withSignIn(res, "expired")
+        fresh = await tokenManager.getBearer(c)
+      } catch (e) {
+        if (e?.signIn === "expired") return withSignIn(res, "expired")
+        return errorResponse(`DuMate 刷新 token 失败：${String(e?.message ?? e)}`, 503, CODES.upstreamUnavailable, { signIn: "kept" })
+      }
+      // 原 401 响应到此确定丢弃（重试或报错都不再回传它的 body）：取消释放连接。
+      cancelBody(res)
+      try {
+        return await finalizeRetry(await forward(fresh))
+      } catch (e) {
+        return classifyFetchError(e)
       }
     }
-    // 网关 403：登录失效文案原样上报；否则视为上游 WAF 瞬态拦截
-    // （实测 2026-12-08 gpt-6-astra 偶发 0.6s 内 "site owner has blocked access"），
-    // 等 3 秒重试一次。
+    // 网关 403：登录失效文案原样上报；否则视为上游 WAF 瞬态拦截，等 3 秒���试一次。
     if (res.status === 403) {
       const marked = await mark403LoginBroken(res)
       if (marked.headers.get("x-magpie-sign-in") === "expired") return marked
-      await new Promise((r) => setTimeout(r, 3_000))
+      cancelBody(res)
+      // 等待可被用户取消打断（原来 setTimeout 死等 3s，取消后仍照发重试）。
+      const aborted = await new Promise((resolve) => {
+        if (requestSignal?.aborted) return resolve(true)
+        const onAbort = () => { clearTimeout(t); resolve(true) }
+        const t = setTimeout(() => { requestSignal?.removeEventListener?.("abort", onAbort); resolve(false) }, 3_000)
+        requestSignal?.addEventListener?.("abort", onAbort, { once: true })
+      })
+      if (aborted) return errorResponse("DuMate 请求已被客户端取消", 499, CODES.clientClosed, { signIn: "kept" })
       try {
-        const retried = await forward(bearer)
-        return retried.status === 403 ? mark403LoginBroken(retried) : retried
-      } catch {
-        return marked
+        return await finalizeRetry(await forward(bearer))
+      } catch (e) {
+        return classifyFetchError(e)
+      }
+    }
+    // 网关对特定模型（BG-*、minimax-m4 等）回 400「required headers invalid」：
+    // 这些 id 在 /models 里存在，但 OpenAI 兼容聊天路径被网关拒（官方客户端走专有协议）。
+    // 映射成模型级 404（只搁置该模型、不杀账号），给用户可读原因，而不是裸 400。
+    // clone 后带上限读：挂住超时则跳过映射，原 body 不消费、原样透传。
+    if (res.status === 400) {
+      const text = await errorBodyText(res.clone())
+      if (text && /required headers invalid/i.test(text)) {
+        cancelBody(res)
+        return errorResponse(
+          "DuMate：该模型在当前客户端不可用（网关拒绝 required headers）。请改用 deepseek/qwen/kimi/glm/doubao 等主力模型。",
+          404,
+          CODES.modelUnavailable,
+          { signIn: "kept" },
+        )
       }
     }
     return res
   }
 }
+
+export const _internal = { withBodyIdleTimeout, errorBodyText, cancelBody }

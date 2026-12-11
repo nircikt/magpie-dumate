@@ -198,27 +198,54 @@ async function getJson(url, timeoutMs = 5000) {
   return res.json()
 }
 
-function cdpSend(ws, id, method, params = {}) {
+function cdpSend(ws, id, method, params = {}, timeoutMs = 5_000) {
   return new Promise((resolve, reject) => {
+    let done = false
+    const finish = (fn, v) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      ws.removeEventListener("message", onMessage)
+      ws.removeEventListener("close", onClose)
+      fn(v)
+    }
     const onMessage = (event) => {
       let msg
       try { msg = JSON.parse(String(event.data)) } catch { return }
       if (msg.id !== id) return
-      ws.removeEventListener("message", onMessage)
-      if (msg.error) reject(new Error(msg.error.message || "CDP error"))
-      else resolve(msg.result)
+      if (msg.error) finish(reject, new Error(msg.error.message || "CDP error"))
+      else finish(resolve, msg.result)
     }
+    // 页面导航/渲染进程崩溃时 ws 会 close 而没有任何响应 —— 必须落定，否则永挂。
+    const onClose = () => finish(reject, new Error("CDP WebSocket 已关闭（页面可能正在跳转）"))
+    const timer = setTimeout(() => finish(reject, new Error(`CDP ${method} 超时（>${timeoutMs}ms）`)), timeoutMs)
     ws.addEventListener("message", onMessage)
-    ws.send(JSON.stringify({ id, method, params }))
+    ws.addEventListener("close", onClose)
+    try { ws.send(JSON.stringify({ id, method, params })) } catch (e) { finish(reject, e) }
+  })
+}
+
+/** 连 page ws，带连接超时；失败/超时都关闭 socket，不留半开连接。 */
+function openPageWs(pageWsUrl, timeoutMs = 5_000) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(pageWsUrl)
+    let done = false
+    const finish = (fn, v) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (fn === reject) { try { ws.close() } catch {} }
+      fn(v)
+    }
+    const timer = setTimeout(() => finish(reject, new Error("CDP WebSocket 连接超时")), timeoutMs)
+    ws.addEventListener("open", () => finish(resolve, ws), { once: true })
+    ws.addEventListener("error", () => finish(reject, new Error("CDP WebSocket 连不上")), { once: true })
+    ws.addEventListener("close", () => finish(reject, new Error("CDP WebSocket 已关闭")), { once: true })
   })
 }
 
 export async function cdpBanner(pageWsUrl, { text, tone = "error" }) {
-  const ws = new WebSocket(pageWsUrl)
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true })
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
-  })
+  const ws = await openPageWs(pageWsUrl)
   try {
     const payload = JSON.stringify({ text: String(text ?? ""), tone })
     const expr = `(() => {
@@ -246,11 +273,7 @@ export async function cdpBanner(pageWsUrl, { text, tone = "error" }) {
 }
 
 async function cdpCookies(pageWsUrl) {
-  const ws = new WebSocket(pageWsUrl)
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true })
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
-  })
+  const ws = await openPageWs(pageWsUrl)
   try {
     await cdpSend(ws, 1, "Network.enable")
     const result = await cdpSend(ws, 2, "Network.getAllCookies")

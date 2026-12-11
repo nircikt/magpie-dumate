@@ -80,26 +80,37 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
   const found = browser ?? findBrowser()
   if (!found?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / 国产壳都没找到）")
   const profile = mkdtempSync(join(tmpdir(), "dumate-login-"))
-  const port = await browserInternal.freePort()
-  const child = spawn(found.path, [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-background-networking",
-    "--disable-sync",
-    "--no-service-autorun",
-    "--disable-features=msEdgeSyncPromoInFirstRun,msMarketingConsent",
-    url,
-  ], { stdio: "ignore", windowsHide: false })
-
-  const cleanup = () => {
-    try { child.kill() } catch {}
-    try { rmSync(profile, { recursive: true, force: true }) } catch {}
+  let child = null
+  const cleanup = async () => {
+    if (child) {
+      try { child.kill() } catch {}
+      // 等浏览器真正退出再删 profile：kill 是异步的，立刻 rmSync 会撞 Windows
+      // 文件占用（EBUSY/EPERM）→ 一次性 profile 目录泄漏在 %TEMP%。
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve()
+        const t = setTimeout(resolve, 3_000)
+        child.once("exit", () => { clearTimeout(t); resolve() })
+      })
+    }
+    for (const ms of [0, 200, 500, 1_000]) {
+      try { rmSync(profile, { recursive: true, force: true }); return } catch { if (ms) await new Promise((r) => setTimeout(r, ms)) }
+    }
   }
   const deadline = Date.now() + timeoutMs
   try {
+    const port = await browserInternal.freePort()
+    child = spawn(found.path, [
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${profile}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-sync",
+      "--no-service-autorun",
+      "--disable-features=msEdgeSyncPromoInFirstRun,msMarketingConsent",
+      url,
+    ], { stdio: "ignore", windowsHide: false })
     let pageWs = ""
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
@@ -149,6 +160,6 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
       : await waitForCapture({ poll, onCapture: async () => ({ done: true }), timeoutMs: Math.max(1, deadline - Date.now()), signal })
     return { cookies: verdict.cookies, result: verdict.result }
   } finally {
-    cleanup()
+    await cleanup()
   }
 }

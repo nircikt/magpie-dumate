@@ -1,12 +1,20 @@
 // tests/throttle.test.mjs —— 账号级节流：全进程串行 + 自适应间隔 + 可取消
 // 间隔在模块加载时读取，必须「先设环境变量，再动态 import」。
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+const gateDir = mkdtempSync(join(tmpdir(), "dum-gate-throttle-"))
+process.env.MAGPIE_DUMATE_GATE_DIR = gateDir
 process.env.MAGPIE_DUMATE_MIN_INTERVAL_MS = "250"
 process.env.MAGPIE_DUMATE_BACKOFF_BASE_MS = "400"
 process.env.MAGPIE_DUMATE_UPSTREAM_TIMEOUT_MS = "150"
 process.env.MAGPIE_DUMATE_BODY_IDLE_MS = "200"
 
-import test from "node:test"
+import test, { after } from "node:test"
 import assert from "node:assert/strict"
+
+after(() => rmSync(gateDir, { recursive: true, force: true }))
 
 const { createChatFetch, _throttleState } = await import("../src/chat.mjs")
 
@@ -108,8 +116,8 @@ test("客户端取消 → 排队中的请求不发上游（僵尸请求归零）
 
   await first
   const secondRes = await second
-  // 取消的请求不会发上游：插件直接回一个错误响应（客户端已断开，回什么都不重要）
-  assert.equal(secondRes.status, 504)
+  // 取消的请求不会发上游：插件回 499（用户取消，不当失败），客户端已断开。
+  assert.equal(secondRes.status, 499)
   assert.match(await secondRes.text(), /取消|Abort|timeout/i)
   // 上游只应被调用一次：第二个在闸门里就被取消，没有发出去
   assert.equal(log.filter((e) => e.phase === "start").length, 1, "被取消的请求仍然打到了上游")
@@ -221,7 +229,7 @@ test("200 SSE 头只发 keepalive 无正文 → body 空闲超时注入错误并
   assert.match(text, /无正文响应/)
   assert.ok(elapsed < 1000, `body 空闲超时应在 200ms 左右触发，实际 ${elapsed}ms`)
 })
-test("429 去掉 retry-after 头并用干净错误体重建（避免网关自动重试挂死）", async () => {
+test("429 透传 retry-after 并用干��错误体重建（重试由文案判，不由头判）", async () => {
   const fetchFn = createChatFetch({
     tokenManager: { getBearer: async () => "bearer", invalidate() {} },
     deviceId: "dev-1",
@@ -234,7 +242,8 @@ test("429 去掉 retry-after 头并用干净错误体重建（避免网关自动
   })
   const r = await fetchFn(CHAT_URL, { method: "POST", body })
   assert.equal(r.status, 429)
-  assert.equal(r.headers.get("retry-after"), null, "必须去掉 retry-after，否则网关会指数退避自动重试")
+  // 契约：429 必带 Retry-After；是否重试由错误体 creditWords+brokeWords 判，绑头无效。
+  assert.equal(r.headers.get("retry-after"), "1", "契约要求 429 透传 Retry-After")
   assert.equal(r.headers.get("content-type"), "application/json")
   const j = await r.json()
   assert.match(j.error.message, /user_rate_limit_exceeded/)

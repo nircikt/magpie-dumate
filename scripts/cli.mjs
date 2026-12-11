@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/cli.mjs —— magpie-dumate-reborn 命令行工具
+// scripts/cli.mjs —— magpie-dumate 命令行工具
 //
 // 用法（二选一）：
 //   magpie-plugin dumate status     查看插件自持的凭据副本 + 宿主账号是否在
@@ -31,6 +31,7 @@ function isDumateKey(k) {
 }
 
 function findKeyByUid(host, uid) {
+  if (!uid) return "" // 空 uid 不匹配，避免覆盖任意空 uid 记录
   for (const [k, v] of Object.entries(host)) {
     if (isDumateKey(k) && String(v?.uid ?? "") === String(uid)) return k
   }
@@ -38,7 +39,11 @@ function findKeyByUid(host, uid) {
 }
 
 function keyForNew(host) {
-  return host[PROVIDER] ? `${PROVIDER}#${Math.random().toString(36).slice(2, 8)}` : PROVIDER
+  if (!host[PROVIDER]) return PROVIDER
+  // 随机后缀查重，避免极小概率撞键整条覆盖另一个账号。
+  let k
+  do { k = `${PROVIDER}#${Math.random().toString(36).slice(2, 8)}` } while (k in host)
+  return k
 }
 
 function backupAuthFile() {
@@ -54,7 +59,9 @@ function backupAuthFile() {
 
 function entryOf({ cookieHeader, uid, bceAccountId = "", displayName = "", profileId = "", source = "", csrftoken = "", expires = 0 }) {
   return {
-    type: "success",
+    // 宿主 save() 落库为 type:"oauth"；续期调度 renewAt() 硬性要求 stored.type==="oauth"。
+    // 写 "success"（callback 专用形状）会让宿主永不调度 auth.refresh，账号 TTL 一过静默死亡。
+    type: "oauth",
     access: `cookie:${cookieHeader}`,
     refresh: "",
     expires: expires || Date.now() + 7 * 24 * 60 * 60_000,
@@ -93,13 +100,20 @@ function cmdRestore() {
   const backups = listAuthBackups()
   if (!backups.length) {
     console.log("没有可恢复的凭据副本（~/.cache/magpie/dumate-auth-*.json 不存在）。")
+    process.exitCode = 1
     return
   }
   const uidFlag = process.argv.indexOf("--uid")
+  if (uidFlag >= 0 && !process.argv[uidFlag + 1]) {
+    console.log("✗ --uid 缺少值：用法 restore --uid <uid>")
+    process.exitCode = 1
+    return
+  }
   const targetUid = uidFlag >= 0 ? String(process.argv[uidFlag + 1] ?? "") : ""
   const chosen = targetUid ? backups.filter((b) => b.uid === targetUid) : backups
   if (!chosen.length) {
     console.log(`没有 uid=${targetUid} 的凭据副本。`)
+    process.exitCode = 1
     return
   }
   backupAuthFile()
@@ -118,17 +132,20 @@ function cmdRestore() {
     console.log("（或重启 magpie；重启前请备份 plugin-auth.json）")
   } else {
     console.log("✗ 写入失败（文件被占用？）请重试。")
+    process.exitCode = 1
   }
 }
 
 function cmdImport() {
   if (!hasDesktopLogin()) {
     console.log(`未找到 DuMate 桌面客户端登录态：${desktopUserDataDir()}\\auth.json / .cookie-key`)
+    process.exitCode = 1
     return
   }
   const profiles = readDesktopProfiles()
   if (!profiles.length) {
     console.log("桌面客户端登录态解密失败或为空。")
+    process.exitCode = 1
     return
   }
   backupAuthFile()
@@ -154,6 +171,7 @@ function cmdImport() {
   }
   if (!imported) {
     console.log("没有可导入的账号（profile 里没有会话 cookie）。")
+    process.exitCode = 1
     return
   }
   if (writeJson(AUTH_FILE, host)) {
@@ -161,6 +179,7 @@ function cmdImport() {
     console.log("下一步：magpie plugin off <spec> && magpie plugin on <spec>，然后 magpie provider on dumate")
   } else {
     console.log("✗ 写入失败（文件被占用？）请重试。")
+    process.exitCode = 1
   }
 }
 
@@ -171,11 +190,12 @@ if (cmd === "status") cmdStatus()
 else if (cmd === "restore") cmdRestore()
 else if (cmd === "import") cmdImport()
 else {
-  console.log(`magpie-dumate-reborn CLI
+  console.log(`magpie-dumate CLI
 
 用法：magpie-plugin dumate <command>
   status    查看插件自持凭据 + 宿主账号
   restore   把自持凭据写回 magpie plugin-auth.json（--uid <uid> 只恢复一个）
   import    从本机 DuMate 桌面客户端导入账号
 `)
+  if (cmd) process.exitCode = 2 // 未知命令
 }

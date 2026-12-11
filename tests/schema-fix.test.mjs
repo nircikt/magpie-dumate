@@ -99,3 +99,60 @@ test("非 JSON 原样返回，不抛", () => {
   assert.equal(out.changed, false)
   assert.equal(out.text, "not json")
 })
+
+// ── 0.3.11 全面自检回归（S1-S7）─────────────────────────────────────────────
+test("S1 畸形 anyOf/oneOf/allOf 非数组不炸请求", () => {
+  const body = { messages: [], tools: [{ type: "function", function: { name: "t", parameters: { type: "object", anyOf: { x: 1 }, properties: {} } } }] }
+  const out = fixChatBody(JSON.stringify(body)) // 不得抛
+  const b = parse(out.text)
+  assert.equal("anyOf" in b.tools[0].function.parameters, false)
+})
+
+test("S2 本地 $ref 内联后再删 $defs，不留悬空引用", () => {
+  const body = { messages: [], tools: [{ type: "function", function: { name: "t", parameters: { type: "object", $defs: { A: { type: "string" } }, properties: { p: { $ref: "#/$defs/A" } } } } }] }
+  const b = parse(fixChatBody(JSON.stringify(body)).text)
+  const params = b.tools[0].function.parameters
+  assert.equal("$defs" in params, false)
+  assert.equal("$ref" in params.properties.p, false)
+  assert.equal(params.properties.p.type, "string")
+})
+
+test("S3 空字符串 arguments 归一成 {}", () => {
+  const body = { messages: [{ role: "assistant", content: null, tool_calls: [{ id: "1", type: "function", function: { name: "noop", arguments: "" } }] }] }
+  const b = parse(fixChatBody(JSON.stringify(body)).text)
+  assert.equal(b.messages[0].tool_calls[0].function.arguments, "{}")
+})
+
+test("S4 缺 type 但有 items 推断为 array", () => {
+  const s = fixJsonSchema({ items: { type: "string" } })
+  assert.equal(s.type, "array")
+  assert.equal(s.items.type, "string")
+})
+
+test("S5 tuple 型 items 数组保留数组并逐项修", () => {
+  const s = fixJsonSchema({ type: "array", items: [{ type: "string" }, { properties: { n: { type: "number" } } }] })
+  assert.equal(Array.isArray(s.items), true)
+  assert.equal(s.items.length, 2)
+  assert.equal(s.items[1].type, "object")
+})
+
+test("S6 非法工具名规范化、重名去重", () => {
+  const body = { messages: [], tools: [
+    { type: "function", function: { name: "bad name!", parameters: { type: "object", properties: {} } } },
+    { type: "function", function: { name: "bad_name_", parameters: { type: "object", properties: {} } } },
+  ] }
+  const out = fixChatBody(JSON.stringify(body))
+  const b = parse(out.text)
+  assert.equal(b.tools[0].function.name, "bad_name_")
+  assert.equal(b.tools.length, 1, "重名应去重")
+  assert.deepEqual(out.dropped, ["bad_name_"])
+})
+
+test("S7 扁平 tool 形状归一成嵌套，不被整体丢弃", () => {
+  const body = { messages: [], tools: [{ type: "function", name: "flat", parameters: { type: "object", properties: { p: { type: "string" } } } }] }
+  const out = fixChatBody(JSON.stringify(body))
+  const b = parse(out.text)
+  assert.equal(b.tools.length, 1)
+  assert.equal(b.tools[0].function.name, "flat")
+  assert.equal(b.tools[0].function.parameters.properties.p.type, "string")
+})

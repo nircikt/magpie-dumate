@@ -69,22 +69,49 @@ export const TOKEN_FALLBACK_TTL_MS = 60 * 60_000
 /** desktop 源 cookie 会话经验时长（到期触发宿主 refresh 重读桌面） */
 export const DESKTOP_SESSION_TTL_MS = 12 * 60 * 60_000
 
+/** browser/manual 源 cookie 会话经验时长（到期前 refresh 会实测续期） */
+export const BROWSER_SESSION_TTL_MS = 7 * 24 * 60 * 60_000
+
 /** 聊天默认 max_tokens 钳制 */
 export const DEFAULT_MAX_TOKENS = 32_768
 
-/** 静态兜底模型表（未登录/目录失败时用；登录后 live 目录替换） */
+/** 静态兜底模型表（未登录/目录失败时用；登录后 live 目录替换）。
+ *  2026-12-11 第四轮校正（逐个 id 实测最小 chat 请求）：移除网关回 400「required headers
+ *  invalid」的死模型 BG-6-S/6.1-S/6.2-A/6.2-S、minimax-m4（/models 里有但 OpenAI 兼容聊天
+ *  路径被拒，官方客户端走专有协议）；补入实测 200 可用的 kimi-k3、qwen3.8-max、qwen38-flash、
+ *  glm-5、doubao-seed-2-0-pro、qwen3.5-397b-a17b、qwen3.5-35b-a3b、ernie-4.5-turbo-vl-32k。
+ *  上游无任何 GPT 系列（gpt-4o 实测 404 invalid_model）。行末输入模态按 live 实测，收图/视频
+ *  的模型 attachment 必须为真，否则兜底时静默关图片能力。 */
 export const MODELS = [
-  ["deepseek-v41-flash", "DeepSeek-V4.1 Flash", 1_000_000, 384_000, true],
-  ["deepseek-v4-pro", "DeepSeek-V4 Pro", 1_000_000, 384_000, false],
-  ["kimi-k3", "Kimi K3", 1_048_576, 1_048_576, false],
-  ["glm-54", "GLM-5.4", 1_000_000, 128_000, false],
-  ["gpt-6-sol", "GPT-6 Sol", 1_050_000, 128_000, false],
-  ["qwen4-max", "Qwen4 Max", 983_000, 128_000, false],
+  ["deepseek-v41-flash", "DeepSeek-V4.1 Flash", 1_000_000, 384_000, true, ["text", "image"]],
+  ["deepseek-v4-pro", "DeepSeek-V4 Pro", 1_000_000, 384_000, true, ["text"]],
+  ["kimi-k31", "Kimi K3.1", 1_048_576, 128_000, true, ["text", "image", "video"]],
+  ["kimi-k3", "Kimi K3", 1_048_576, 1_048_576, false, ["text", "image", "video"]],
+  ["qwen4-max", "Qwen4 Max", 983_000, 128_000, true, ["text", "image", "video"]],
+  ["qwen3.8-max", "Qwen3.8 Max", 983_000, 128_000, false, ["text", "image", "video"]],
+  ["qwen38-flash", "Qwen3.8 Flash", 983_000, 128_000, true, ["text", "image", "video"]],
+  ["glm-53", "GLM-5.3", 1_000_000, 128_000, true, ["text"]],
+  ["glm-53-flash", "GLM-5.3 Flash", 1_000_000, 128_000, true, ["text", "image", "video"]],
+  ["glm-5", "GLM-5", 1_000_000, 128_000, false, ["text"]],
+  ["doubao-seed-2-0-pro", "Doubao Seed 2.0 Pro", 200_000, 32_000, false, ["text"]],
+  ["qwen3.5-397b-a17b", "Qwen3.5 397B A17B", 200_000, 32_000, false, ["text"]],
+  ["qwen3.5-35b-a3b", "Qwen3.5 35B A3B", 200_000, 32_000, false, ["text"]],
+  ["ernie-4.5-turbo-vl-32k", "ERNIE 4.5 Turbo VL 32K", 200_000, 32_000, false, ["text"]],
 ]
 
 export function staticModels() {
   const out = {}
-  for (const [id, name, context, output, reasoning] of MODELS) {
+  const bools = (arr) => ({
+    text: arr.includes("text"),
+    image: arr.includes("image"),
+    audio: arr.includes("audio"),
+    video: arr.includes("video"),
+    pdf: arr.includes("pdf"),
+  })
+  for (const [id, name, context, output, reasoning, inputMods = ["text"]] of MODELS) {
+    const mods = [...new Set(inputMods.filter((x) => ["text", "image", "audio", "video", "pdf"].includes(x)))]
+    if (!mods.includes("text")) mods.unshift("text")
+    const attachment = mods.some((m) => m !== "text")
     out[id] = {
       id,
       name,
@@ -92,16 +119,17 @@ export function staticModels() {
       status: "active",
       limit: { context, output },
       tool_call: true,
+      toolcall: true,
       reasoning: !!reasoning,
-      attachment: false,
-      modalities: { input: ["text"], output: ["text"] },
+      attachment,
+      modalities: { input: mods, output: ["text"] },
       capabilities: {
         temperature: true,
         reasoning: !!reasoning,
         toolcall: true,
-        attachment: false,
-        input: { text: true, image: false, audio: false, video: false, pdf: false },
-        output: { text: true },
+        attachment,
+        input: { text: true, ...bools(mods) },
+        output: { text: true, image: false, audio: false, video: false, pdf: false },
       },
     }
   }

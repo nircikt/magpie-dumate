@@ -1,6 +1,6 @@
 {
   "name": "magpie-dumate",
-  "version": "0.3.7",
+  "version": "0.3.15",
   "description": "magpie / OpenCode provider plugin for Baidu DuMate (百度搭子): cookie login with self-healing auth backup, gateway chat, live model catalog and daily check-in.",
   "type": "module",
   "main": "./index.mjs",
@@ -39,6 +39,6 @@
   },
   "scripts": {
     "test": "node --test \"tests/**/*.test.mjs\"",
-    "check": "node --check index.mjs && node --check scripts/cli.mjs"
+    "check": "node --check index.mjs && node --check scripts/cli.mjs && node --test tests/mount.test.mjs"
   }
 }

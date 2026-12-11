@@ -27,8 +27,8 @@ export function fixJsonSchema(schema, depth = 0) {
     out.type = typeof first === "string" ? first : "object"
   }
   if (typeof out.type !== "string" || !out.type) {
-    // 有 properties/required 就一定是 object，否则按 object 兜底
-    out.type = out.properties || out.required ? "object" : "string"
+    // 有 properties/required 就一定是 object；有 items 是 array；否则按 object 兜底
+    out.type = out.properties || out.required ? "object" : out.items !== undefined ? "array" : "string"
   }
 
   if (out.properties && typeof out.properties === "object" && !Array.isArray(out.properties)) {
@@ -43,11 +43,19 @@ export function fixJsonSchema(schema, depth = 0) {
     delete out.properties
   }
 
-  if (out.items !== undefined) out.items = fixJsonSchema(out.items, depth + 1)
+  // items：tuple（数组）逐项修并保留数组；单 schema 递归修。
+  if (Array.isArray(out.items)) {
+    out.items = out.items.map((s) => fixJsonSchema(s, depth + 1))
+  } else if (out.items !== undefined) {
+    out.items = fixJsonSchema(out.items, depth + 1)
+  }
 
-  if (out.anyOf) out.anyOf = out.anyOf.map((s) => fixJsonSchema(s, depth + 1))
-  if (out.oneOf) out.oneOf = out.oneOf.map((s) => fixJsonSchema(s, depth + 1))
-  if (out.allOf) out.allOf = out.allOf.map((s) => fixJsonSchema(s, depth + 1))
+  // 组合键必须是数组才 map；畸形非数组直接删，避免 .map 抛错炸掉整条请求。
+  for (const key of ["anyOf", "oneOf", "allOf"]) {
+    if (out[key] === undefined) continue
+    if (Array.isArray(out[key])) out[key] = out[key].map((s) => fixJsonSchema(s, depth + 1))
+    else delete out[key]
+  }
 
   // required 只能是字符串数组
   if (out.required !== undefined) {
@@ -68,18 +76,58 @@ export function fixJsonSchema(schema, depth = 0) {
   return out
 }
 
+/** 内联本地 $ref（#/$defs/… 或 #/definitions/…），再交给 fixJsonSchema 删 defs。
+ *  否则删了 defs 却留下 $ref → 悬空引用，网关 400。带环守卫；解不开的 $ref 删除降级。 */
+export function inlineLocalRefs(schema) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema
+  const defs = { ...(schema.$defs ?? {}), ...(schema.definitions ?? {}) }
+  const resolve = (ref) => {
+    if (typeof ref !== "string") return undefined
+    const m = ref.match(/^#\/(?:\$defs|definitions)\/(.+)$/)
+    if (!m) return undefined
+    return defs[m[1]]
+  }
+  const walk = (node, seen) => {
+    if (!node || typeof node !== "object") return node
+    if (Array.isArray(node)) return node.map((n) => walk(n, seen))
+    if (typeof node.$ref === "string") {
+      if (seen.has(node.$ref)) { const { $ref, ...rest } = node; return rest } // 环：去掉 ref
+      const target = resolve(node.$ref)
+      if (target && typeof target === "object") {
+        const { $ref, ...rest } = node
+        return { ...walk(target, new Set([...seen, node.$ref])), ...rest }
+      }
+      const { $ref, ...rest } = node // 解不开：删 ref 降级
+      return rest
+    }
+    const out = {}
+    for (const [k, v] of Object.entries(node)) out[k] = walk(v, seen)
+    return out
+  }
+  return walk(schema, new Set())
+}
+
 /** 修单个 tool。返回 null 表示这个 tool 无法修（没有名字），应丢弃。 */
 export function fixTool(tool) {
   if (!tool || typeof tool !== "object" || Array.isArray(tool)) return null
-  const fn = tool.function && typeof tool.function === "object" ? { ...tool.function } : null
-  if (!fn) return null
-  const name = typeof fn.name === "string" ? fn.name : ""
+  // 扁平形状 {type:"function",name,parameters} 归一成嵌套 {type:"function",function:{…}}
+  let fn
+  if (tool.function && typeof tool.function === "object") {
+    fn = { ...tool.function }
+  } else if (typeof tool.name === "string") {
+    fn = { name: tool.name, description: tool.description, parameters: tool.parameters, strict: tool.strict }
+  } else {
+    return null
+  }
+  let name = typeof fn.name === "string" ? fn.name : ""
+  // 工具名只允许 ^[A-Za-z0-9_-]{1,64}$：非法字符规范化为 _，超长截断；空名丢弃。
+  name = name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)
   if (!name) return null
   fn.name = name
   if (fn.description !== undefined && typeof fn.description !== "string") {
     fn.description = String(fn.description)
   }
-  const fixed = fixJsonSchema(fn.parameters)
+  const fixed = fixJsonSchema(inlineLocalRefs(fn.parameters))
   // 顶层必须是 object
   fixed.type = "object"
   if (!fixed.properties || typeof fixed.properties !== "object" || Array.isArray(fixed.properties)) {
@@ -95,7 +143,11 @@ function fixToolCall(tc) {
   if (!tc || typeof tc !== "object") return tc
   const fn = tc.function
   if (!fn || typeof fn !== "object") return tc
-  if (typeof fn.arguments === "string") return tc
+  if (typeof fn.arguments === "string") {
+    // 无参工具常发 arguments:""，后端要求合法 JSON 对象字符串 → 归一成 "{}"
+    if (!fn.arguments.trim()) return { ...tc, function: { ...fn, arguments: "{}" } }
+    return tc
+  }
   if (fn.arguments === undefined || fn.arguments === null) {
     return { ...tc, function: { ...fn, arguments: "{}" } }
   }
@@ -135,10 +187,14 @@ export function fixChatBody(bodyText) {
       changed = true
     } else {
       const fixedTools = []
+      const seenNames = new Set()
       for (const t of body.tools) {
         const f = fixTool(t)
-        if (f) fixedTools.push(f)
-        else dropped.push(t?.function?.name ?? t?.type ?? "<unnamed>")
+        if (!f) { dropped.push(t?.function?.name ?? t?.name ?? t?.type ?? "<unnamed>"); continue }
+        // 重名工具会让网关 400：保留首个，丢弃后续重名。
+        if (seenNames.has(f.function.name)) { dropped.push(f.function.name); continue }
+        seenNames.add(f.function.name)
+        fixedTools.push(f)
       }
       if (!fixedTools.length) {
         delete body.tools
@@ -181,4 +237,4 @@ export function fixChatBody(bodyText) {
   return { text: changed ? JSON.stringify(body) : bodyText, changed, dropped }
 }
 
-export const _internal = { fixJsonSchema, fixTool, fixToolCall }
+export const _internal = { fixJsonSchema, fixTool, fixToolCall, inlineLocalRefs }

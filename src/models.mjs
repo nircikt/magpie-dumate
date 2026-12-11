@@ -16,7 +16,6 @@ const EXCLUDED_INTERNAL_IDS = new Set([
 ])
 
 const INTERNAL_PATTERN = /(?:embedding|reranker|ocr|^llm-mock$|^dumate-image|^tmp\d+-)/i
-const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in|未登录|会话已?失效/i
 const positive = (n) => Number.isSafeInteger(n) && n > 0
 
 function isInternal(id) {
@@ -45,7 +44,7 @@ function entryOf(id, { name, context, output, input, outputMods, reasoning, tool
     api: { id, url: GATEWAY_BASE, npm: SDK },
     status: "active",
     limit: { context, output },
-    tool_call: toolcall !== false,
+    toolcall: toolcall !== false,
     reasoning: !!reasoning,
     attachment,
     modalities: { input, output: outputMods.length ? outputMods : ["text"] },
@@ -117,6 +116,25 @@ export async function loadModels({ bearer, deviceId, accountId, fetchImpl = fetc
     if (entry) out[entry.id] = entry
   }
   if (!Object.keys(out).length) return null
+  return out
+}
+
+// 默认只列实���可用的主力聊天模型；show_all_models 打开时返回全部 live 目录。
+// 2026-12-11：剔除网关 400「required headers invalid」的死模型（BG-*、minimax-m4），
+// 补入实测 200 可用模型；与 context.mjs 静态兜底表一致。
+export const MAIN_CHAT_MODEL_IDS = Object.freeze([
+  "deepseek-v41-flash", "deepseek-v4-pro",
+  "kimi-k31", "kimi-k3",
+  "qwen4-max", "qwen3.8-max", "qwen38-flash",
+  "glm-53", "glm-53-flash", "glm-5",
+  "doubao-seed-2-0-pro",
+  "qwen3.5-397b-a17b", "qwen3.5-35b-a3b",
+  "ernie-4.5-turbo-vl-32k",
+])
+
+export function filterMainModels(models) {
+  const out = {}
+  for (const id of MAIN_CHAT_MODEL_IDS) if (models?.[id]) out[id] = models[id]
   return out
 }
 

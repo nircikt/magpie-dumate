@@ -29,6 +29,8 @@ export function writeJson(file, value) {
         while (Date.now() < until) { /* busy wait 微秒级 */ }
       }
     }
+    // rename 全部失败也要清掉 tmp，否则 ~/.cache/magpie 积累 *.tmp-<pid>-<ts> 垃圾。
+    try { rmSync(tmp, { force: true }) } catch {}
     return false
   } catch {
     try { rmSync(tmp, { force: true }) } catch {}

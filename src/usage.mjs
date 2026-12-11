@@ -38,9 +38,16 @@ export function computeUsage(result) {
   ].filter((p) => p && typeof p === "object" && String(p.product ?? "dumate") === "dumate")
 
   const active = pools.filter((p) => p.status === "active")
-  const total = active.reduce((s, p) => s + num(p.totalPoints), 0)
-  const used = active.reduce((s, p) => s + num(p.usedPoints), 0)
-  const remaining = Math.max(0, total - used)
+  const pooledTotal = active.reduce((s, p) => s + num(p.totalPoints), 0)
+  const pooledUsed = active.reduce((s, p) => s + num(p.usedPoints), 0)
+  // 上游 quota_overview 顶层给的是账号总账；分池只覆盖 active 活跃包。
+  // 顶层数值有效时优先用顶层，否则退回分池求和（旧接口 / 字段缺失）。
+  const topTotal = Number(r.totalPoints)
+  const topUsed = Number(r.usedPoints)
+  const authoritative = Number.isFinite(topTotal) && topTotal > 0 && Number.isFinite(topUsed) && topUsed >= 0
+  const total = authoritative ? topTotal : pooledTotal
+  const used = authoritative ? topUsed : pooledUsed
+  const remaining = Math.max(0, Math.round((total - used) * 100) / 100)
 
   let plan = "体验版"
   let best = -1
@@ -62,26 +69,34 @@ export function computeUsage(result) {
     if (!earliest || ms < earliest.ms) earliest = { ms, iso, runsOut: left }
   }
 
-  const usedPct = total > 0 ? Math.round((used / total) * 10000) / 100 : 100
-  const windows = [{
+  const reported = authoritative || active.length > 0
+  const usedPct = total > 0 ? Math.min(100, Math.round((used / total) * 10000) / 100) : 100
+  const windows = [reported ? {
     name: "积分余额",
     used: usedPct,
     display: `已用 ${fmtPoints(used)} / ${fmtPoints(total)} 积分`,
     unit: "积分",
     ...(total > 0 ? { amount: remaining, limit: total } : {}),
-    ...(earliest ? { runsOutAt: earliest.iso, runsOut: earliest.runsOut } : {}),
+    ...(earliest ? { runsOutAt: earliest.iso, runsOut: Math.min(earliest.runsOut, remaining) } : {}),
+  } : {
+    name: "积分余额",
+    display: "额度未知",
+    unit: "积分",
   }]
 
+  const throttled = r.modelThrottleInfo?.throttled === true ? " · 模型限流中" : ""
   return {
     plan,
     windows,
-    note: `剩余 ${fmtPoints(remaining)} 积分`,
+    note: reported ? `剩余 ${fmtPoints(remaining)} 积分${throttled}` : "额度未知",
   }
 }
 
-/** SWR 缓存：成功 60s / 失败 5s；同账号单飞。 */
+/** SWR 缓存：成功 60s / 失败 5s；同账号单飞。
+ *  缓存/单飞表挂 globalThis：gateway 与 GUI 是多宿主实例，各自建 Map 会重复打 quota。 */
 export function createUsage(deps) {
-  const cache = new Map()
+  const cache = (globalThis.__magpieDumateUsageCache ??= new Map())
+  const inflight = (globalThis.__magpieDumateUsageInflight ??= new Map())
   return async function usage(getAuth) {
     let auth
     try {
@@ -98,20 +113,28 @@ export function createUsage(deps) {
       if (hit.value) return hit.value
       if (hit.error) return hit.error
     }
-    try {
-      const api = deps.consoleApiFor(creds)
-      const result = await api.get(QUOTA_PATH, QUOTA_QUERY)
-      const value = computeUsage(result)
-      cache.set(key, { at: now + 60_000, value })
-      return value
-    } catch (e) {
-      if (e?.signIn === "expired") {
-        cache.delete(key)
-        return { error: `登录已失效：${e?.message ?? e}`, signIn: "expired" }
+    const pending = inflight.get(key)
+    if (pending) return pending
+    const p = (async () => {
+      try {
+        const api = deps.consoleApiFor(creds)
+        const result = await api.get(QUOTA_PATH, QUOTA_QUERY)
+        const value = computeUsage(result)
+        cache.set(key, { at: Date.now() + 60_000, value })
+        return value
+      } catch (e) {
+        if (e?.signIn === "expired") {
+          cache.delete(key)
+          return { error: `登录已失效：${e?.message ?? e}`, signIn: "expired" }
+        }
+        const err = { error: `额度读取失败：${e?.message ?? e}`, signIn: "kept" }
+        cache.set(key, { at: Date.now() + 5_000, error: err })
+        return err
+      } finally {
+        inflight.delete(key)
       }
-      const err = { error: `额度读取失败：${e?.message ?? e}` }
-      cache.set(key, { at: now + 5_000, error: err })
-      return err
-    }
+    })()
+    inflight.set(key, p)
+    return p
   }
 }

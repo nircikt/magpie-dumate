@@ -81,23 +81,27 @@ export function deriveWithAddon(addonPath = ADDON_PATH) {
       reject(e)
       return
     }
+    let settled = false
+    const settle = (fn, v) => { if (!settled) { settled = true; fn(v) } }
     const timer = setTimeout(() => {
       worker.terminate().catch(() => {})
-      reject(new Error(`device_info.node 派生超时（>${ADDON_TIMEOUT_MS}ms）`))
+      settle(reject, new Error(`device_info.node 派生超时（>${ADDON_TIMEOUT_MS}ms）`))
     }, ADDON_TIMEOUT_MS)
     worker.once("message", (msg) => {
       clearTimeout(timer)
       worker.terminate().catch(() => {})
-      if (msg?.ok && DEVICE_ID_RE.test(msg.id)) resolve(msg.id)
-      else reject(new Error(msg?.error || `addon 返回形状非法：${String(msg?.id ?? "").slice(0, 24)}…`))
+      if (msg?.ok && DEVICE_ID_RE.test(msg.id)) settle(resolve, msg.id)
+      else settle(reject, new Error(msg?.error || `addon 返回形状非法：${String(msg?.id ?? "").slice(0, 24)}…`))
     })
     worker.once("error", (e) => {
       clearTimeout(timer)
-      reject(e)
+      settle(reject, e)
     })
     worker.once("exit", (code) => {
       clearTimeout(timer)
-      if (code !== 0) reject(new Error(`device worker 退出码 ${code}`))
+      // worker 静默 exit(0)（addon 崩了没 postMessage）也必须落定，
+      // 否则 Promise 永挂 → getDeviceId → loader 整条登录/请求链卡死。
+      settle(reject, new Error(`device worker 退出码 ${code}（未返回设备 ID）`))
     })
   })
 }

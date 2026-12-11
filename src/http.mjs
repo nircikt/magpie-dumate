@@ -8,21 +8,27 @@ export const CODES = {
   upstreamUnavailable: "upstream_unavailable",
   upstreamTimeout: "upstream_timeout",
   rateLimited: "rate_limited",
+  modelUnavailable: "model_unavailable",
   internalError: "internal_error",
+  clientClosed: "client_closed_request",
 }
 
-/** 构造 OpenAI 兼容错误 Response。signIn: "kept" | "expired" 写进 X-Magpie-Sign-In 头。 */
-export function errorResponse(message, status = 500, code = CODES.upstreamError, { signIn = "kept" } = {}) {
+/** 构造 OpenAI 兼容错误 Response。signIn: "kept" | "expired" 写进 X-Magpie-Sign-In 头。
+ *  extraHeaders 可透传上游头（如 429 的 Retry-After）。 */
+export function errorResponse(message, status = 500, code = CODES.upstreamError, { signIn = "kept", extraHeaders } = {}) {
   const body = JSON.stringify({
     error: { message: String(message ?? ""), type: "error", code },
   })
-  return new Response(body, {
-    status,
-    headers: {
-      "content-type": "application/json",
-      "x-magpie-sign-in": signIn,
-    },
-  })
+  const headers = {
+    "content-type": "application/json",
+    "x-magpie-sign-in": signIn,
+  }
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null && v !== "") headers[String(k).toLowerCase()] = String(v)
+    }
+  }
+  return new Response(body, { status, headers })
 }
 
 /** 给已有 Response 补 sign-in 头（body 按引用转移，不消费）。 */
