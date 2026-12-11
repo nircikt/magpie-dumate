@@ -427,7 +427,7 @@ test("fetchUserInfo：302 无 Set-Cookie → session_expired (282-285)", { timeo
 // 缺陷 1：acquireFileLock 在无法删除的 stale 锁（锁路径=目录）上同步死循环，饿死事件循环。
 test("缺陷1：锁路径被目录占据 → acquireFileLock 同步死循环（子进程哨兵判定）", { timeout: 10000 }, async () => {
   const childGate = mkdtempSync(join(tmpdir(), "cov-chat-hang-"))
-  const child = spawn(NODE, ["C:\\Users\\c\\AppData\\Local\\Temp\\cov-chat-2071548020\\tests\\hang-child.mjs", REPO, childGate], {
+  const child = spawn(NODE, [fileURLToPath(new URL("./hang-child.mjs", import.meta.url)), REPO, childGate], {
     env: { ...process.env, USERPROFILE: home, HOME: home }, stdio: ["ignore", "pipe", "pipe"],
   })
   let out = ""

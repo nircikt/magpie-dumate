@@ -19,7 +19,9 @@ const imp = (rel) => import(pathToFileURL(join(REPO, rel)).href)
 // 钉死 TEMP/TMP 与 cwd：宿主后台任务会把 TEMP 重定向到工作区，且工作区根有一个 0 字节
 // package.json（Invalid package config）；eval worker 的 require 会按 cwd 查包配置，
 // cwd 落在工作区时假 addon 一律被这个坏 package.json 炸掉。
-const TMP_ROOT = "C:\\Users\\c\\AppData\\Local\\Temp\\cov-sys-n0lr0dnrurs"
+// 自建临时根：不能钉死某个会话的临时目录（那个目录被清理后本文件直接 ENOENT 崩，
+// clean clone 复现不出全绿）。
+const TMP_ROOT = mkdtempSync(join(tmpdir(), "cov-sys-root-"))
 process.env.TEMP = TMP_ROOT
 process.env.TMP = TMP_ROOT
 process.chdir(TMP_ROOT)

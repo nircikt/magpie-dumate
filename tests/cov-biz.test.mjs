@@ -5,9 +5,12 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { join } from "node:path"
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
 
 // ── home 隔离：必须在 dynamic import 之前 ──
-const HOME_DIR = String.raw`C:\Users\c\AppData\Local\Temp\cov-biz-coifs2\home`
+// 自建临时 home，不钉死某个会话的目录（否则与并行会话互相污染，且目录被清理后失效）。
+const HOME_DIR = mkdtempSync(join(tmpdir(), "cov-biz-home-"))
 process.env.USERPROFILE = HOME_DIR
 process.env.HOME = HOME_DIR
 
