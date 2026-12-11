@@ -4,7 +4,7 @@
 // machine 模式才走本机真实链（addon → 纯 JS HMAC → 客户端落盘 → 自持久化）。
 // 只写 ~/.cache/magpie（0600 原子写），不写客户端目录，不发网络请求。
 
-import { createHmac, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -158,9 +158,22 @@ export async function getDeviceId(opts = {}) {
   throw new Error("无法获取 DuMate 设备 ID：addon / MachineGuid / 客户端落盘 / 本地缓存全部不可用")
 }
 
-export function perAccountDeviceFile(uid) {
+/** 旧口径文件名：有损 sanitize + 截断，"acct:1" 与 "acct_1" 会撞同一个文件。
+ *  仅用于读取历史落盘，保证升级后既有账号的设备 ID 不被孤立。 */
+export function legacyPerAccountDeviceFile(uid) {
   const safe = String(uid ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "default"
   return join(homedir(), ".cache", "magpie", `dumate-device-${safe}.json`)
+}
+
+/** 每账号设备文件名：uid 哈希保证单射。
+ *  原来 replace+slice 是有损映射，两个不同 uid 会共享同一「独立虚拟设备」，
+ *  上游看到两账号同指纹，反风控隔离失效。保留短 sanitize 前缀仅为可读。 */
+export function perAccountDeviceFile(uid) {
+  const raw = String(uid ?? "")
+  if (!raw) return join(homedir(), ".cache", "magpie", "dumate-device-default.json")
+  const prefix = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24)
+  const hash = createHash("sha256").update(raw).digest("hex").slice(0, 32)
+  return join(homedir(), ".cache", "magpie", `dumate-device-${prefix}-${hash}.json`)
 }
 
 export async function getVirtualDeviceId(uid, opts = {}) {
@@ -168,6 +181,14 @@ export async function getVirtualDeviceId(uid, opts = {}) {
   const mk = (id) => ({ id, hex: id.slice("1|windows.".length), virtual: true })
   const existing = readPersistedDeviceId(file)
   if (existing) return mk(existing)
+  // 升级兼容：新哈希名没有就读旧有损名，沿用既有设备 ID，别让老账号换指纹。
+  if (!opts.persistFile) {
+    const legacy = readPersistedDeviceId(legacyPerAccountDeviceFile(uid))
+    if (legacy) {
+      persistDeviceId(legacy, file)
+      return mk(legacy)
+    }
+  }
   const id = deriveDeviceIdFromGuid(opts.guid !== undefined ? opts.guid : randomUUID())
   if (persistDeviceId(id, file)) return mk(id)
   // 落盘失败（缓存目录不可写/被占用/父路径是文件）时 writeJson 只静默返回 false。

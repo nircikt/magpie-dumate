@@ -58,7 +58,11 @@ export function createTokenManager({ fetchImpl = fetch, deviceId, deviceIdFor, c
             acquired = await fetchToken(creds, base)
             break
           } catch (e) {
-            const switchable = e?.network === true || e?.nonJson === true || Number(e?.status) >= 500
+            // nonJson 必须限定 2xx：永久 403/400 的 HTML（封禁/WAF）换 host 也一样被拒，
+            // 原条件不看状态码，一次拒绝要连打 3 个 host 才报错，放大请求量还拖慢归因。
+            const status = Number(e?.status)
+            const switchable = e?.network === true || status >= 500
+              || (e?.nonJson === true && status >= 200 && status < 300)
             if (e?.signIn === "expired" || !switchable) throw e
             lastError = e
           }

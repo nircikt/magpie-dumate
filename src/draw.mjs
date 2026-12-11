@@ -130,6 +130,7 @@ export async function drawLoop({ api, fetchImpl = fetch, creds, deviceId, maxDra
     if (draws === 0) notes.push("今日无免费抽奖次数")
     return { draws, notes }
   } catch (e) {
-    return { draws, notes, error: e?.message ?? String(e) }
+    // 保留 status/code：调用方要区分永久失败与抖动，不能靠消息文案猜。
+    return { draws, notes, error: e?.message ?? String(e), errorStatus: e?.status, errorCode: e?.code }
   }
 }

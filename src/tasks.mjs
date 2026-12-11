@@ -15,6 +15,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { GATEWAY_BASE, CHAT_UA, CLIENT_VERSION } from "./context.mjs"
 import { readJson, writeJson } from "./store.mjs"
+import { isPermanentFailure } from "./console-api.mjs"
 
 const ACTIVITY = "/api/dumate/activity"
 export const TASK_PATHS = Object.freeze({
@@ -185,8 +186,10 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
     )
     const groups = Array.isArray(result?.groups) ? result.groups : []
     tasks = groups.flatMap((g) => (Array.isArray(g?.tasks) ? g.tasks : []))
-  } catch {
+  } catch (e) {
     summary.listFailed = true
+    // 404 / 活动未开放这类永久失败，当天重试一万次也不会变；调用方据此不拖垮整天的结论。
+    summary.listPermanent = isPermanentFailure(e)
     summary.notes.push("任务列表读取失败")
     return summary
   }

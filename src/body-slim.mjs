@@ -14,6 +14,13 @@
 // 直接返回 null，不解析。
 
 function stableKey(value) {
+  // JSON.stringify 把 Infinity/-Infinity/NaN 一律写成 "null"，把 -0 写成 "0"：
+  // 语义不同的两条消息会算出同一个 key 而被折叠，违反「删除内容逐字节等于保留内容」。
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return `#num:${String(value)}`
+    if (Object.is(value, -0)) return "#num:-0"
+    return JSON.stringify(value)
+  }
   if (value === null || typeof value !== "object") return JSON.stringify(value)
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
   const keys = Object.keys(value).sort()

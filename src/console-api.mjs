@@ -48,6 +48,15 @@ function apiError(message, { status = 0, code = "upstream_error", signIn = "kept
   return Object.assign(new Error(message), { status, code, signIn, ...rest })
 }
 
+/** 永久性失败判定：重试永远不会成功的那一类。
+ *  每日 checkin 用它区分「抖动（当天重试有意义）」与「状态门槛（重试只是白打请求）」。
+ *  只在有正向证据时判永久，其余一律当抖动 —— 宁可多试一次，不可漏领一天。 */
+export function isPermanentFailure(e) {
+  const status = Number(e?.status)
+  if (status === 404 || status === 410) return true
+  return /不存在|未开放|已结束|已下线|无资格|不符合条件|未参与|不在活动|not\s+found|no\s+longer\s+available/i.test(String(e?.message ?? ""))
+}
+
 function expiredFromBody(body, text) {
   const code = body?.code
   if (EXPIRED_API_CODES.includes(Number(code)) || code === "Unauthorized") return true
@@ -126,10 +135,16 @@ export async function readConsoleResponse(res, url = "") {
       signIn: "expired",
     })
   }
-  // 成功码归一：数值/字符串 0 或 200、success:true、或无 code 但有 result 都算成功，
-  // 避免把字符串成功码 / 省略 code 的正常响应当业务错误抛掉。
-  const c = Number(body?.code)
-  const okCode = c === 0 || c === 200 || body?.success === true || (body?.code === undefined && body?.result !== undefined)
+  // 成功码归一：数值/字符串 0 或 200、success:true、或无可用 code 但有 result 都算成功。
+  // 但 Number(null)/Number("")/Number([])/Number(false) 全是 0 —— 直接 Number(body.code)
+  // 会把 {code:null,message:"系统繁忙"} 这类错误信封当成功吞掉：登录校验空 result 也算通过、
+  // 签到假成功、额度/任务静默丢数据。与 usage.mjs strictNum / models.mjs strictPositiveInt 同口径。
+  const rawCode = body?.code
+  const codePresent = typeof rawCode === "number"
+    ? Number.isFinite(rawCode)
+    : typeof rawCode === "string" && rawCode.trim() !== "" && Number.isFinite(Number(rawCode))
+  const c = codePresent ? Number(rawCode) : NaN
+  const okCode = c === 0 || c === 200 || body?.success === true || (!codePresent && body?.result !== undefined)
   if (!okCode || body?.success === false) {
     throw apiError(messageText(body?.message) || `console 业务错误 code=${body?.code}`, {
       status: 200,

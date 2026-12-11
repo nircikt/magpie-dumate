@@ -383,8 +383,24 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
           const header = buildCookieHeader(match.cookies, CONSOLE_HOST)
           const raw = String(auth?.access ?? "")
           const old = raw.startsWith("cookie:") ? raw.slice("cookie:".length) : ""
-          if (!header || header === old) return undefined
+          if (!header) return undefined
           const expires = Date.now() + DESKTOP_SESSION_TTL_MS
+          if (header === old) {
+            // 桌面客户端没轮换 Cookie ≠  会话失效。这里返回 undefined 会让 expires 不顺延，
+            // 账号每 DESKTOP_SESSION_TTL_MS 被宿主判死一次（用户没重开客户端就 12h 掉线）。
+            // browser/manual 分支对「Cookie 未变但仍有效」是显式续期的，desktop 必须同语义。
+            syncBackup({
+              uid: uid || match.bceAccountId,
+              cookieHeader: header,
+              csrftoken: meta.csrftoken || uid,
+              bceAccountId: meta.bceAccountId || uid,
+              displayName: meta.displayName || "",
+              source: "desktop",
+              profileId: meta.profileId || profileId,
+              expires,
+            })
+            return { expires }
+          }
           const nextMeta = {
             ...meta,
             cookieHeader: header,

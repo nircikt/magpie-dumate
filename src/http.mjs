@@ -35,5 +35,10 @@ export function errorResponse(message, status = 500, code = CODES.upstreamError,
 export function withSignIn(res, signIn) {
   const headers = new Headers(res.headers)
   headers.set("x-magpie-sign-in", signIn)
+  // fetch 已把 body 解压，但 content-encoding/content-length 仍描述线上字节。
+  // 带着头回传，下游按头解压报 incorrect header check、按长度截断得到半个 JSON。
+  // 与 chat.mjs decodedHeaders 同口径（body 按引用转移，删头无副作用）。
+  headers.delete("content-encoding")
+  headers.delete("content-length")
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
 }

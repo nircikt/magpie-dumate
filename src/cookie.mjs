@@ -81,6 +81,15 @@ export function decryptDesktopCookies(userDataDir) {
   return profiles
 }
 
+/** 只剥「成对且长度≥2」的外层引号（浏览器 cookie store 的传输引号）。
+ *  build / parse / extractCsrfToken 必须同口径，否则往返不对称、csrf 与请求头不一致。
+ *  贪婪的 /^["']+|["']+$/ 会削掉值内容里的孤立引号：say "hi" 少一个字符， lone " 直接变空串。 */
+function unquoteValue(raw) {
+  const s = String(raw ?? "")
+  if (s.length >= 2 && (s[0] === '"' || s[0] === "'") && s[s.length - 1] === s[0]) return s.slice(1, -1)
+  return s
+}
+
 /** Cookie 请求头序列化（官方逐字复刻）。 */
 export function buildCookieHeader(cookies, hostname = CONSOLE_HOSTNAME) {
   if (!cookies || cookies.length === 0) return ""
@@ -91,8 +100,13 @@ export function buildCookieHeader(cookies, hostname = CONSOLE_HOSTNAME) {
   })
   return matched
     .map((c) => {
-      let val = String(c.value ?? "").replace(/^["']+|["']+$/g, "")
-      if (/[:|;=\s]/.test(val)) val = `"${val}"`
+      const raw = String(c.value ?? "")
+      let val = unquoteValue(raw)
+      if (/[:|;=\s"']/.test(val)) {
+        // 用值里没出现的那种引号包裹，否则 nick="say "hi" 是畸形头，解析回来必截断。
+        const q = val.includes('"') ? "'" : '"'
+        val = `${q}${val}${q}`
+      }
       return `${c.name}=${val}`
     })
     .join("; ")
@@ -109,7 +123,7 @@ export function extractCsrfToken(cookies, hostname = CONSOLE_HOSTNAME) {
     const domain = c.domain.startsWith(".") ? c.domain.slice(1) : c.domain
     return hostname === domain || hostname.endsWith("." + domain)
   })
-  return found?.value ? String(found.value).replace(/^["']+|["']+$/g, "") : ""
+  return found?.value ? unquoteValue(found.value) : ""
 }
 
 /** 会话必需 cookie 是否齐备。 */
@@ -168,7 +182,7 @@ export function parseCookieHeader(header) {
     const eq = part.indexOf("=")
     if (eq <= 0) continue
     const name = part.slice(0, eq).trim()
-    const value = part.slice(eq + 1).trim().replace(/^["']+|["']+$/g, "")
+    const value = unquoteValue(part.slice(eq + 1).trim())
     if (!name) continue
     out.push({ name, value })
   }

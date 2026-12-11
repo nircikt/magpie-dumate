@@ -103,15 +103,32 @@ function keyForEntry(host, uid, cookieHeader) {
   return keyForNew(host)
 }
 
+/** 备份宿主 auth；返回 false 表示调用方必须中止，绝不能在没有备份时覆盖宿主凭据。 */
 function backupAuthFile() {
+  let original
   try {
-    const original = readFileSync(AUTH_FILE, "utf8")
+    original = readFileSync(AUTH_FILE, "utf8")
+  } catch (e) {
+    if (e?.code === "ENOENT") {
+      console.log("（宿主 auth 文件不存在，跳过备份）")
+      return true
+    }
+    console.error(`宿主 auth 文件不可读，已中止以防抹号：${e?.message ?? e}`)
+    process.exitCode = 1
+    return false
+  }
+  try {
     mkdirSync(BACKUP_DIR, { recursive: true })
     const bak = join(BACKUP_DIR, `plugin-auth.json.bak-dumate-${Date.now()}`)
     writeFileSync(bak, original, "utf8")
     console.log(`已备份宿主 auth 文件：${bak}`)
-  } catch {
-    console.log("（宿主 auth 文件不存在或不可读，跳过备份）")
+    return true
+  } catch (e) {
+    // 原来这里静默 catch 后照常覆盖 plugin-auth.json 并打印「✓ 已恢复」：
+    // 备份目录不可写时写坏其它 provider 账号就再也回滚不了。
+    console.error(`备份写入失败，已中止（不覆盖宿主 auth，避免无法回滚）：${e?.message ?? e}`)
+    process.exitCode = 1
+    return false
   }
 }
 
@@ -177,7 +194,7 @@ function cmdRestore() {
   }
   const host = hostAuthOrAbort()
   if (!host) return
-  backupAuthFile()
+  if (!backupAuthFile()) return
   let restored = 0
   for (const b of chosen) {
     const key = keyForEntry(host, b.uid, b.cookieHeader)
@@ -210,7 +227,7 @@ function cmdImport() {
   }
   const host = hostAuthOrAbort()
   if (!host) return
-  backupAuthFile()
+  if (!backupAuthFile()) return
   let imported = 0
   for (const p of profiles) {
     const cookieHeader = buildCookieHeader(p.cookies, CONSOLE_HOST)

@@ -14,6 +14,20 @@ const WIN_EXES = [
   "liebao.exe", "Maxthon.exe", "UCBrowser.exe", "Quark.exe", "msedge.exe",
 ]
 
+/** reg query 输出取值：REG_SZ 与 REG_EXPAND_SZ 都认。
+ *  只认 REG_SZ 会把 Edge/国产壳常见的 REG_EXPAND_SZ（%ProgramFiles%\...）判成「没装」。 */
+export function regLineValue(out) {
+  const line = String(out ?? "").split("\n").find((l) => /REG_(?:EXPAND_)?SZ/i.test(l))
+  // reg 输出按 "\n" 切后行尾仍带 "\r"；用 (.*)$ 会因 . 不匹配 \r 而整条失配。
+  const m = line?.match(/REG_(?:EXPAND_)?SZ\s+([\s\S]*)$/i)
+  return m ? m[1].trim() : ""
+}
+
+/** 展开 %VAR%（Windows 环境变量名不区分大小写，Node 在 win32 上已按此代理 process.env）。 */
+export function expandEnvVars(p) {
+  return String(p ?? "").replace(/%([^%]+)%/g, (whole, name) => process.env[name] ?? whole)
+}
+
 export function registryAppPath(exe) {
   if (process.platform !== "win32") return ""
   for (const root of ["HKCU", "HKLM"]) {
@@ -23,8 +37,7 @@ export function registryAppPath(exe) {
     ]) {
       try {
         const out = execFileSync("reg", ["query", `${root}\\${tail}`, "/ve"], { encoding: "utf8", timeout: 5000 })
-        const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
-        const path = line?.split("REG_SZ")[1]?.trim()
+        const path = expandEnvVars(regLineValue(out))
         if (path && existsSync(path)) return path
       } catch {}
     }
@@ -47,8 +60,7 @@ function regValue(key, value = "/ve") {
   const args = value === "/ve" ? ["query", key, "/ve"] : ["query", key, "/v", value]
   try {
     const out = execFileSync("reg", args, { encoding: "utf8", timeout: 5000, windowsHide: true })
-    const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
-    return line?.split("REG_SZ")[1]?.trim() ?? ""
+    return expandEnvVars(regLineValue(out))
   } catch {
     return ""
   }
@@ -58,8 +70,11 @@ export function exeFromCommand(cmd) {
   const s = String(cmd ?? "")
   const quoted = s.match(/"([^"]+\.exe)"/i)
   if (quoted) return quoted[1]
-  const bare = s.match(/([^\s"]+\.exe)/i)
-  return bare ? bare[1] : ""
+  // 未加引号的路径极常含空格（C:\Program Files\...）。按空白切会截成 "C:\Program"，
+  // exists 必然失败 → 系统默认浏览器整个被漏掉，登录降级甚至报「没有可用浏览器」。
+  // 从串首非贪婪匹配到第一个 .exe，空格留在路径里。
+  const bare = s.trim().match(/^(.+?\.exe)(?=\s|$)/i)
+  return bare ? bare[1].trim() : ""
 }
 
 export function defaultBrowser({ platform = process.platform, lookup = registryAppPath, exists = existsSync, readReg = regValue } = {}) {
@@ -171,7 +186,8 @@ export function findBrowser({ platform = process.platform, env = process.env, ex
 
 export function selectCookies(cookies, names) {
   const want = new Set(names)
-  const found = {}
+  // 原型名 cookie（__proto__）用普通对象赋值会走 Object.prototype setter：键丢失、值被吞。
+  const found = Object.create(null)
   for (const c of cookies ?? []) {
     if (!c?.name || !want.has(c.name)) continue
     if (typeof c.value !== "string" || c.value === "") continue

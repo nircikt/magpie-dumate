@@ -6,6 +6,7 @@
 import { drawLoop } from "./draw.mjs"
 import { runDailyTasks } from "./tasks.mjs"
 import { claimNewUserBenefit } from "./newuser.mjs"
+import { isPermanentFailure } from "./console-api.mjs"
 
 const INFO_PATH = "/api/dumate/points/loginBonusInfo"
 const BONUS_PATH = "/api/dumate/points/loginBonus"
@@ -79,10 +80,13 @@ export function createCheckin(deps) {
             if (r.rewardDraws > 0) rewards.push(`+${r.rewardDraws} 抽奖次数`)
             parts.push(`任务×${r.completed}${rewards.length ? `（${rewards.join("、")}）` : ""}`)
           }
-          if (r.listFailed) { parts.push("任务列表读取失败"); failed = true }
+          if (r.listFailed) {
+            parts.push("任务列表读取失败")
+            if (!r.listPermanent) failed = true
+          }
         } catch (e) {
           parts.push(`任务失败：${e?.message ?? e}`)
-          failed = true
+          if (!isPermanentFailure(e)) failed = true
         }
       }
 
@@ -98,13 +102,14 @@ export function createCheckin(deps) {
           const won = r.draws > 0 ? `抽奖×${r.draws}${prizes ? `（${prizes}）` : ""}` : ""
           if (r.error) {
             parts.push(won ? `${won}，后续抽奖失败：${r.error}` : "抽奖失败")
-            failed = true
+            // drawLoop 保留 errorStatus/errorCode，按结构判永久，不靠文案猜。
+            if (!isPermanentFailure({ status: r.errorStatus, code: r.errorCode, message: r.error })) failed = true
           } else if (won) {
             parts.push(won)
           }
         } catch (e) {
           parts.push(`抽奖失败：${e?.message ?? e}`)
-          failed = true
+          if (!isPermanentFailure(e)) failed = true
         }
       }
     } catch (e) {
