@@ -82,7 +82,15 @@ export function fixJsonSchema(schema, depth = 0) {
 
   // required 只能是字符串数组
   if (out.required !== undefined) {
-    const req = Array.isArray(out.required) ? out.required.filter((x) => typeof x === "string") : []
+    let req = Array.isArray(out.required) ? out.required.filter((x) => typeof x === "string") : []
+    // 严格工具（additionalProperties:false）或压根没声明属性时，required 指向未声明的
+    // 属性会被后端判非法 → 整条请求 400。删掉这类悬空名字，别留着一个永远满足不了的约束。
+    if (out.properties && typeof out.properties === "object" && !Array.isArray(out.properties)) {
+      const declared = Object.keys(out.properties)
+      if (out.additionalProperties === false || declared.length === 0) {
+        req = req.filter((k) => declared.includes(k))
+      }
+    }
     if (req.length) out.required = req
     else delete out.required
   }
@@ -160,6 +168,21 @@ export function fixTool(tool) {
   fixed.type = "object"
   if (!fixed.properties || typeof fixed.properties !== "object" || Array.isArray(fixed.properties)) {
     fixed.properties = {}
+  }
+  // 顶层是联合（anyOf/oneOf/allOf）时 fixJsonSchema 不会凭空造 properties，
+  // 留空就把工具的全部参数悄悄清空了（模型再也传不了参，工具静默废掉）。
+  // 取第一个带 properties 的分支提上来保住参数定义，组合键本身保留。
+  if (!Object.keys(fixed.properties).length) {
+    for (const key of ["anyOf", "oneOf", "allOf"]) {
+      const branches = Array.isArray(fixed[key]) ? fixed[key] : []
+      const donor = branches.find((b) => b && typeof b === "object" && !Array.isArray(b)
+        && b.properties && typeof b.properties === "object" && Object.keys(b.properties).length)
+      if (donor) {
+        fixed.properties = { ...donor.properties }
+        if (!fixed.required && Array.isArray(donor.required) && donor.required.length) fixed.required = [...donor.required]
+        break
+      }
+    }
   }
   fn.parameters = fixed
   if (fn.strict !== undefined && typeof fn.strict !== "boolean") delete fn.strict
@@ -253,6 +276,10 @@ export function fixChatBody(bodyText) {
         changed = true
       }
     }
+  } else if (body.tool_choice !== undefined) {
+    // 请求里根本没有 tools（或已被删空）时，tool_choice 是悬空引用，后端报未知工具。
+    delete body.tool_choice
+    changed = true
   }
 
   // ③ messages[].tool_calls[].function.arguments 必须是字符串

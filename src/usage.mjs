@@ -82,9 +82,11 @@ export function computeUsage(result) {
   let earliest = null
   for (const p of active) {
     const pt = strictNum(p.totalPoints)
+    if (pt === null) continue // 连总量都没报，算不出剩余
     const pu = strictNum(p.usedPoints)
-    if (pt === null || pu === null) continue // 没报全就算不出剩余，不猜
-    const left = Math.max(0, pt - pu)
+    // used 没报时按「尚未使用」估剩余：到期预警宁可早报也不能不报（漏报 = 积分作废）。
+    // 这里只影响到期提醒的估算，对外报告的 used 仍走 strictNum，不编造。
+    const left = Math.max(0, pt - (pu ?? 0))
     if (left <= 0) continue
     const raw = p.pointsExpireDate ?? p.expireDate
     const iso = toIso(raw)
@@ -107,6 +109,9 @@ export function computeUsage(result) {
     name: "积分余额",
     display: "额度未知",
     unit: "积分",
+    // 余额未知不等于到期日未知：上游给了 pointsExpireDate 就必须照样预警，
+    // 否则「额度未知」这一支会把到期提醒整条吞掉，用户积分静默作废。
+    ...(earliest ? { runsOutAt: earliest.iso, runsOut: earliest.runsOut } : {}),
   }]
 
   const throttled = r.modelThrottleInfo?.throttled === true ? " · 模型限流中" : ""

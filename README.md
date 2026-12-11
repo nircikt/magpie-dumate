@@ -7,6 +7,20 @@
 - **provider id**：`dumate`（agent 里用 `dumate/<model>` 选模型）
 - **许可**：MIT
 
+## 0.3.18 全面自检修复（第十轮）
+
+本轮重点复查第九轮改动本身，修掉 8 类缺陷，其中 2 类是第九轮修复自己引入的回归。新增 11 条行为回归测试。
+
+- **Cookie 撇号吞掉后续全部 cookie（第九轮引入，凭据级）**：第九轮的引号感知切分在值的任意位置遇引号就进引号态，而 buildCookieHeader 并不给撇号加引号。`nick=O'Brien; BDUSS=SECRET; bce-user-info=CSRF` 被解析成一条 cookie，BDUSS 与 csrf ���段丢失；mergeSetCookies 还会因此认不出重名而追加出 `BDUSS=OLD; BDUSS=NEW`，服务端取旧值使轮换再次失效。现只有「值的首个非空白字符」是引号才开引号态。
+- **到期预警被「额度未知」分支吞掉（第九轮引入）**：第九轮把 usedPoints 缺失的池整体排除后，runsOutAt 也一并消失，用户积分静默作废。现总量已知即按「尚未使用」估剩余照常预警，且「额度未知」分支同样输出 runsOutAt；对外报告的 used 仍严格不编造。
+- **联合类型参数被清空**：顶层 parameters 是 anyOf/oneOf 时，fixTool 强注 type:object 后 properties 留空，工具全部参数悄悄消失。现取第一个带 properties 的分支提上来，组合键保留。
+- **无 tools 时 tool_choice 悬空**：请求不带 tools 却带 tool_choice 时原样透传，网关报未知工具。现删除。
+- **required 指向未声明属性**：严格工具（additionalProperties:false）或完全没声明属性时，悬空 required 会被后端判非法。现过滤掉未声明的名字。
+- **新号福利编造奖励数字**：`Number(true)===1` 让布尔 points 变成「+1 积分」。现拒布尔/数组/空白串。
+- **Set-Cookie 引号值被分号撕断**：与请求头同口径改用引号感知切分。
+- **空 uid 账号备份互相覆盖**：空 uid 一律落 dumate-auth-default.json，第二个账号覆盖第一个，宿主丢凭据时只能救回最后登录的那个。现用 Cookie 指纹区分，与 CLI 账号键同口径。
+
+验证：11 条新测试先实测 8 红（含 3 条补扫）后全绿；全量 188/188。另按「同类 bug 全库扫」复查 Number 强转、原型名赋值、Response 重建、toISOString、cookie 切分、错误属性六类模式在全部源码中的同型实例。
 ## 0.3.17 全面自检修复（第九轮）
 
 本轮本地全读聊天链路 + 两路独立审计，修复 16 类缺陷，新增 20 条行为回归测试。

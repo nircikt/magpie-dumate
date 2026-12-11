@@ -132,6 +132,8 @@ export function splitCookieHeader(header) {
   const parts = []
   let cur = ""
   let quote = ""
+  let seenEq = false
+  let atValueStart = false
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i]
     if (quote) {
@@ -139,8 +141,20 @@ export function splitCookieHeader(header) {
       if (ch === quote) quote = ""
       continue
     }
-    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue }
-    if (ch === ";") { parts.push(cur); cur = ""; continue }
+    if (!seenEq) {
+      if (ch === "=") { seenEq = true; atValueStart = true; cur += ch; continue }
+      if (ch === ";") { parts.push(cur); cur = ""; continue }
+      cur += ch
+      continue
+    }
+    // 只有「值的首个非空白字符」是引号才算开引号。buildCookieHeader 不给撇号加引号，
+    //
+    if (atValueStart) {
+      if (ch === " " || ch === "\t") { cur += ch; continue }
+      atValueStart = false
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue }
+    }
+    if (ch === ";") { parts.push(cur); cur = ""; seenEq = false; atValueStart = false; continue }
     cur += ch
   }
   parts.push(cur)

@@ -196,7 +196,8 @@ export function mergeSetCookies(cookieHeader, setCookies) {
     pairs.push([name, value])
   }
   for (const sc of setCookies ?? []) {
-    const parts = String(sc).split(";")
+    // Set-Cookie 的值也可能带引号且内含分号，按 ";" 硬切会把值截断（与请求头同口径）。
+    const parts = splitCookieHeader(sc)
     const first = parts[0]
     const eq = first.indexOf("=")
     if (eq <= 0) continue

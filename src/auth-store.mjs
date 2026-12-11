@@ -9,6 +9,7 @@ import { readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { readJson, writeJson } from "./store.mjs"
+import { cookieFingerprint } from "./cookie.mjs"
 
 const CACHE_DIR = join(homedir(), ".cache", "magpie")
 
@@ -20,7 +21,11 @@ export function authBackupFile(uid, dir = CACHE_DIR) {
 /** 登录成功时调用：把凭据副本写入插件自己的缓存（失败不阻塞登录）。 */
 export function saveAuthBackup({ uid, cookieHeader, csrftoken = "", bceAccountId = "", displayName = "", source = "", profileId = "", expires = 0 }, dir = CACHE_DIR) {
   if (!cookieHeader) return false
-  return writeJson(authBackupFile(uid || "default", dir), {
+  // 空 uid（旧版桌面单账号回退）原来一律落 dumate-auth-default.json：
+  // 第二个账号直接覆盖第一个的备份，宿主丢凭据时只能救回最后登录的那个。
+  // 用 Cookie 指纹区分，与 CLI 的 dumate#fp-<hash> 账号键同口径。
+  const key = uid || `fp-${cookieFingerprint(cookieHeader)}`
+  return writeJson(authBackupFile(key, dir), {
     uid: String(uid ?? ""),
     cookieHeader,
     csrftoken: String(csrftoken ?? ""),

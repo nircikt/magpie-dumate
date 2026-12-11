@@ -62,7 +62,13 @@ export async function claimNewUserBenefit({ api, creds }) {
 
   try {
     const result = await api.post(NEWUSER_PATHS.activate, undefined)
-    const points = Number(result?.points ?? 0)
+    // 拒布尔/数组/空白串：Number(true)===1、Number(["500"])===500 会被当成真实奖励，
+    // 给用户报一个凭空捏造的「+1 积分」。厂商没报就不算领取成功。
+    const rawPoints = result?.points
+    const pointsOk = rawPoints !== null && rawPoints !== undefined
+      && typeof rawPoints !== "boolean" && typeof rawPoints !== "object"
+      && !(typeof rawPoints === "string" && !rawPoints.trim())
+    const points = pointsOk && Number.isFinite(Number(rawPoints)) ? Number(rawPoints) : 0
     const status = String(result?.status ?? "")
     const granted = status === "activated" && points > 0
     writeJson(file, {
