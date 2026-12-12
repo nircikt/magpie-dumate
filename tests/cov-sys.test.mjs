@@ -408,13 +408,13 @@ test("schema fixChatBody：非对象 body 原样返回（252-253）", T, () => {
   }
 })
 
-test("schema fixChatBody：tools 全部被丢弃 → 删 tools+tool_choice（276-278）", T, () => {
+test("schema fixChatBody：tools 全丢 → 删 tools，保留合法字符串 tool_choice（0.3.26）", T, () => {
   const r = schemaFix.fixChatBody(JSON.stringify({ tools: [{ type: "function" }], tool_choice: "auto", messages: [] }))
   assert.equal(r.changed, true)
   assert.equal(r.dropped.length, 1)
   const body = JSON.parse(r.text)
   assert.equal(body.tools, undefined)
-  assert.equal(body.tool_choice, undefined)
+  assert.equal(body.tool_choice, "auto") // 0.3.26：字符串枚举合法，保留
 })
 
 test("schema fixChatBody：parallel_tool_calls 删除（324-326）", T, () => {

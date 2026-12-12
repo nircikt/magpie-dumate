@@ -197,12 +197,23 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
 
     if (kind === "query") {
       if (state.queries >= maxQueries || !task.query) { summary.skipped += 1; continue }
+      // getBearer 是本地/网络准备，尚未发出提问，失败绝不能占额度。
+      // 先拿到 bearer 再预扣，保证「请求发出即占一条」（0.3.26 修 0.3.25 回归）。
+      let bearer
+      try {
+        bearer = await tokenManager.getBearer(creds)
+      } catch {
+        summary.failed += 1
+        save()
+        continue
+      }
+      if (!budgetLeft() || state.queries >= maxQueries) { summary.skipped += 1; continue }
       // 预算预扣：请求发出即占一条，失败不回滚。
       // 原实现只在成功后 +1，429/超时下实际发出 N 条却记 0 条，每日闸形同虚设。
       // 先扣再发，保证「提问 ≤ maxQueries」是发出数的硬上限，不是成功数的上限。
       state.queries += 1
+      save()
       try {
-        const bearer = await tokenManager.getBearer(creds)
         const wait = Math.max(1_000, Math.min(TASK_LIMITS.chatTimeoutMs, deadline - Date.now()))
         await withTimeout(
           sendTaskQuery({ fetchImpl, bearer, query: task.query, deviceId, deadlineMs: Date.now() + wait, model: freeTaskModel }),

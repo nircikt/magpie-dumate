@@ -162,6 +162,42 @@ export function inlineLocalRefs(schema) {
   return walk(schema, new Set())
 }
 
+/**
+ * 工具名规范化单一真源（0.3.26）。
+ *
+ * 旧版 `name.replace(/[^A-Za-z0-9_-]/g,"_")` 对全中文名会把「查询天气」「查询股票」
+ * 都压成 `____`：后者被重名去重丢弃，而 tool_choice 的名字也 norm 成 `____`，
+ * 反而命中保留下来的前者 → 强制调用了错误的工具。中文是本插件主场景，必踩。
+ *
+ * 新口径：合法字符原样保留；非法字符编码成 `_uXXXX_`（可逆、不同中文名不同）；
+ * 编码后仍超 64 时，尾部换成稳定 hash 后缀，避免截断碰撞。工具名与 tool_choice
+ * 必须走同一个函数，否则「名字同步」无从谈起。
+ */
+function normalizeToolName(raw) {
+  let name = typeof raw === "string" ? raw : ""
+  // ASCII 非法字符保持旧口径压成 `_`（get.weather → get_weather 兼容既有调用方）；
+  // 只有非 ASCII 字符（中文/emoji 等）才编码成 `_uXXXX_`，避免出现
+  // 「查询天气」「查询股票」都被压成 `____` 的碰撞。
+  name = name.replace(/[^A-Za-z0-9_-]/g, (ch) => {
+    const cp = ch.codePointAt(0)
+    return cp <= 127
+      ? "_"
+      : cp <= 0xffff
+        ? `_u${cp.toString(16).padStart(4, "0")}_`
+        : `_u${cp.toString(16)}_` // 天文数字码位（emoji 代理对按码位编码）
+  })
+  if (name.length > 64) {
+    // FNV-1a 32bit，稳定且无依赖；保留前 53 位 + `_h` + 8 位 hash = 62。
+    let h = 0x811c9dc5
+    for (let i = 0; i < name.length; i++) {
+      h ^= name.charCodeAt(i)
+      h = Math.imul(h, 0x01000193) >>> 0
+    }
+    name = `${name.slice(0, 53)}_h${h.toString(16).padStart(8, "0")}`
+  }
+  return name
+}
+
 /** 修单个 tool。返回 null 表示这个 tool 无法修（没有名字），应丢弃。 */
 export function fixTool(tool) {
   if (!tool || typeof tool !== "object" || Array.isArray(tool)) return null
@@ -175,8 +211,7 @@ export function fixTool(tool) {
     return null
   }
   let name = typeof fn.name === "string" ? fn.name : ""
-  // 工具名只允许 ^[A-Za-z0-9_-]{1,64}$：非法字符规范化为 _，超长截断；空名丢弃。
-  name = name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)
+  name = normalizeToolName(name)
   if (!name) return null
   fn.name = name
   if (fn.description !== undefined && typeof fn.description !== "string") {
@@ -263,7 +298,8 @@ export function fixChatBody(bodyText) {
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools) || body.tools.length === 0) {
       delete body.tools
-      if (body.tool_choice !== undefined) delete body.tool_choice
+      // 对象形式指向不存在的工具，必须删；字符串枚举 "none"/"auto"/"required" 合法，保留。
+      if (body.tool_choice !== undefined && typeof body.tool_choice !== "string") delete body.tool_choice
       changed = true
     } else {
       const fixedTools = []
@@ -278,7 +314,8 @@ export function fixChatBody(bodyText) {
       }
       if (!fixedTools.length) {
         delete body.tools
-        delete body.tool_choice
+        // 同上：只删对象形式的悬空引用，字符串枚举保留。
+        if (body.tool_choice !== undefined && typeof body.tool_choice !== "string") delete body.tool_choice
         changed = true
       } else {
         if (JSON.stringify(fixedTools) !== JSON.stringify(body.tools)) changed = true
@@ -292,10 +329,12 @@ export function fixChatBody(bodyText) {
   //    · 重名工具丢掉第二个时 dropped 里就有保留工具的名字 → 仍然有效的强制选工具被误删成 auto；
   //    · 工具名被规范化（get.weather → get_weather）或截断到 64 字符时完全不同步 →
   //      tool_choice 指向不存在的工具，网关 400（正是本模块要防的事故）。
+  // 0.3.26：字符串形式 "none"/"auto"/"required" 是 OpenAI 合法枚举，与工具名无关，
+  // 必须原样保留。旧版无差别 delete 会把 "none" 变成默认 auto → 模型越权调工具。
   if (Array.isArray(body.tools) && body.tool_choice && typeof body.tool_choice === "object") {
     const n = body.tool_choice?.function?.name
     if (typeof n === "string") {
-      const norm = n.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)
+      const norm = normalizeToolName(n)
       const kept = body.tools.some((t) => t?.function?.name === norm)
       if (!kept) {
         delete body.tool_choice
@@ -305,8 +344,9 @@ export function fixChatBody(bodyText) {
         changed = true
       }
     }
-  } else if (body.tool_choice !== undefined) {
-    // 请求里根本没有 tools（或已被删空）时，tool_choice 是悬空引用，后端报未知工具。
+  } else if (body.tool_choice !== undefined && typeof body.tool_choice !== "string") {
+    // 请求里根本没有 tools（或已被删空）时，对象形式的 tool_choice 是悬空引用，
+    // 后端报未知工具。字符串枚举无此问题，原样保留。
     delete body.tool_choice
     changed = true
   }

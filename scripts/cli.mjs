@@ -179,13 +179,25 @@ function cmdRestore() {
     process.exitCode = 1
     return
   }
+  // 0.3.26：同时支持 `--uid X` 与 `--uid=X`。旧版只认空格形式，
+  // `--uid=xxx` 时 indexOf("--uid") 返回 -1 → targetUid="" → chosen=全部备份，
+  // 凭据恢复静默扩大到所有账号（可回滚，但属实质作用域缺陷）。
   const uidFlag = process.argv.indexOf("--uid")
+  const uidEq = process.argv.find((a) => a.startsWith("--uid="))
+  if (uidFlag < 0 && uidEq !== undefined) {
+    const v = uidEq.slice("--uid=".length)
+    if (!v) {
+      console.log("✗ --uid 缺少值：用法 restore --uid <uid>")
+      process.exitCode = 1
+      return
+    }
+  }
   if (uidFlag >= 0 && !process.argv[uidFlag + 1]) {
     console.log("✗ --uid 缺少值：用法 restore --uid <uid>")
     process.exitCode = 1
     return
   }
-  const targetUid = uidFlag >= 0 ? String(process.argv[uidFlag + 1] ?? "") : ""
+  const targetUid = uidFlag >= 0 ? String(process.argv[uidFlag + 1]) : (uidEq !== undefined ? uidEq.slice("--uid=".length) : "")
   const chosen = targetUid ? backups.filter((b) => b.uid === targetUid) : backups
   if (!chosen.length) {
     console.log(`没有 uid=${targetUid} 的凭据副本。`)

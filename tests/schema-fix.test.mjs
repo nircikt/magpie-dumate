@@ -44,11 +44,11 @@ test("布尔 schema / null parameters → 合法 object", () => {
   }
 })
 
-test("空 tools 数组 → 删掉 tools 与 tool_choice", () => {
+test("空 tools 数组 → 删 tools，保留合法字符串 tool_choice（0.3.26）", () => {
   const body = { messages: [], tools: [], tool_choice: "auto" }
   const b = parse(fixChatBody(JSON.stringify(body)).text)
   assert.equal("tools" in b, false)
-  assert.equal("tool_choice" in b, false)
+  assert.equal(b.tool_choice, "auto")
 })
 
 test("tool_calls.function.arguments 是对象 → 转字符串", () => {
@@ -72,7 +72,7 @@ test("name 为空的 tool 丢弃，且 tool_choice 指向它时一并删掉", ()
   const b = parse(out.text)
   assert.equal(b.tools.length, 1)
   assert.equal(b.tools[0].function.name, "ok")
-  assert.equal("tool_choice" in b, false)
+  assert.equal(b.tool_choice, undefined) // 对象形式指向被丢弃的工具 → 删（字符串枚举另测）
   assert.deepEqual(out.dropped, [""])
 })
 
