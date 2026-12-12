@@ -184,20 +184,29 @@ function cmdRestore() {
   // 凭据恢复静默扩大到所有账号（可回滚，但属实质作用域缺陷）。
   const uidFlag = process.argv.indexOf("--uid")
   const uidEq = process.argv.find((a) => a.startsWith("--uid="))
-  if (uidFlag < 0 && uidEq !== undefined) {
-    const v = uidEq.slice("--uid=".length)
-    if (!v) {
-      console.log("✗ --uid 缺少值：用法 restore --uid <uid>")
-      process.exitCode = 1
-      return
-    }
-  }
-  if (uidFlag >= 0 && !process.argv[uidFlag + 1]) {
+  // 空格形式的值必须「存在且不是另一个选项」：`restore --uid --force` 里 --force 不是 uid，
+  // 旧写法会把它当 uid 去找副本（报「没有 uid=--force」），提示误导。
+  const spaceRaw = uidFlag >= 0 ? process.argv[uidFlag + 1] : undefined
+  const spaceVal = typeof spaceRaw === "string" && spaceRaw !== "" && !spaceRaw.startsWith("--") ? spaceRaw : ""
+  const eqVal = uidEq !== undefined ? uidEq.slice("--uid=".length) : ""
+  // --uid= 出现但为空是畸形用法，明确报错，绝不静默退化成「恢复全部账号」。
+  if (uidEq !== undefined && !eqVal) {
     console.log("✗ --uid 缺少值：用法 restore --uid <uid>")
     process.exitCode = 1
     return
   }
-  const targetUid = uidFlag >= 0 ? String(process.argv[uidFlag + 1]) : (uidEq !== undefined ? uidEq.slice("--uid=".length) : "")
+  if (uidFlag >= 0 && !spaceVal && !eqVal) {
+    console.log("✗ --uid 缺少值：用法 restore --uid <uid>")
+    process.exitCode = 1
+    return
+  }
+  // 两种写法同时出现且不一致 = 用户意图不明，报错而不是静默挑一个。
+  if (spaceVal && eqVal && spaceVal !== eqVal) {
+    console.log(`✗ --uid 冲突：--uid ${spaceVal} 与 --uid=${eqVal}，请只保留一种写法`)
+    process.exitCode = 1
+    return
+  }
+  const targetUid = spaceVal || eqVal
   const chosen = targetUid ? backups.filter((b) => b.uid === targetUid) : backups
   if (!chosen.length) {
     console.log(`没有 uid=${targetUid} 的凭据副本。`)

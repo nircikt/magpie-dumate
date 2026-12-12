@@ -101,15 +101,30 @@ function withBodyIdleTimeout(res, idleMs) {
   let tail = "" // 跨分块残留：判断超时是否停在半行上
   let atLineStart = true
   let inComment = false
-  /** SSE 注释行（以 ":" 开头）与纯空白不算正文；其余任何字节都算。跨分片保持行状态。 */
+  let prefix = 0 // 当前行已匹配 "data:" 前几个字符
+  const DATA_PREFIX = "data:"
+  /** SSE 注释行（以 ":" 开头）、纯空白、以及**空 data 行**（"data:" 后面没有内容）
+   *  都算 keepalive，不算正文。跨分片保持行状态。
+   *  空 data 行必须排除：上游只反复发 "data:\r\n"（判定式心跳）时包体字节持续到达、
+   *  真正的正文永远不来，而旧实现把 "d"/"a"/"t"/"a"/":" 当正文 → 看门狗被无限续期，
+   *  与「只认真实 data 续期」的契约正好相反。 */
   const hasPayload = (s) => {
     let found = false
     for (const ch of s) {
-      if (ch === "\n") { atLineStart = true; inComment = false; continue }
+      if (ch === "\n") { atLineStart = true; inComment = false; prefix = 0; continue }
+      // 行首仍在前缀匹配阶段：吃掉 "data:" 这 5 个字符（它们本身不是正文）
+      if (atLineStart && prefix < DATA_PREFIX.length) {
+        if (ch === DATA_PREFIX[prefix]) {
+          prefix += 1
+          if (prefix === DATA_PREFIX.length) atLineStart = false
+          continue
+        }
+      }
       if (atLineStart) {
         atLineStart = false
-        if (ch === ":") { inComment = true; continue }
+        if (ch === ":") { inComment = true; prefix = DATA_PREFIX.length; continue }
       }
+      prefix = DATA_PREFIX.length // 本行前缀已定（data 行 / 普通行），后续都是内容
       if (!inComment && ch !== "\r" && ch !== " " && ch !== "\t") found = true
     }
     return found
@@ -572,8 +587,10 @@ export async function rewriteChatBody(bodyText, { getOutputLimit, fetchImpl = fe
   }
   if (!hasMax && !hasMaxCompletion) { body.max_tokens = cap; changed = true }
 
-  // ② 流式必须带 include_usage
-  if (body.stream === true && body.stream_options?.include_usage !== true) {
+  // ② 流式必须带 include_usage。上游按 truthy 判流，`"true"`/`1` 同样开流；
+  //    只认 === true 会让这类请求整段丢掉 usage（计费/对账缺数）。
+  const streamOn = body.stream === true || body.stream === 1 || body.stream === "true"
+  if (streamOn && body.stream_options?.include_usage !== true) {
     body.stream_options = { ...(body.stream_options ?? {}), include_usage: true }
     changed = true
   }
@@ -690,6 +707,24 @@ async function normalize429(res) {
   )
 }
 
+/** 200 信封里的业务码 → HTTP 语义（精确集合，绝不用正则宽匹配）。
+ *  不用泛化正则判 401 是硬规矩：「model requires premium token」这类文案属于模型级错误，
+ *  正则一撞就把好账号标成掉线。这里只认各家固定枚举值。 */
+const ENVELOPE_429 = new Set([
+  "rate_limit", "rate_limited", "rate_limit_exceeded", "user_rate_limit_exceeded",
+  "too_many_requests", "quota_exceeded", "insufficient_quota", "quota_exhausted",
+  "insufficient_balance", "out_of_quota",
+])
+const ENVELOPE_401 = new Set([
+  "sign_in_required", "sign_in_expired", "unauthorized", "unauthenticated",
+  "invalid_token", "invalid_api_key", "authentication_error", "token_expired",
+  "session_expired", "not_logged_in",
+])
+const ENVELOPE_400 = new Set([
+  "invalid_request", "invalid_request_error", "bad_request", "invalid_parameter", "validation_error",
+])
+const ENVELOPE_404 = new Set(["model_not_found", "model_unavailable", "model_not_supported"])
+
 /** 200 + JSON（非 SSE）必须解 body 归一业务码：stream 请求回 JSON 错误信封是常态，
  *  只看状态码会把错误当成功流透传（契约 A1）。读 body 带空闲超时，挂死即断开。 */
 async function normalizeJsonResponse(res, ctl, idleMs) {
@@ -712,13 +747,35 @@ async function normalizeJsonResponse(res, ctl, idleMs) {
   if (err && (err.message || err.code || err.type)) {
     const msg = String(err.message ?? err.code ?? "上游返回错误")
     const status = Number(err.status ?? err.code)
-    const httpStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502
+    const code = String(err.code ?? err.type ?? "").trim().toLowerCase()
+    let httpStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : 0
+    // 业务码常常是字符串（"rate_limit" / "sign_in_required"），Number() 得 NaN → 旧实现
+    // 一律降级 502 kept：429 信封不进 normalize429（丢 Retry-After 与欠费文案、宿主照常
+    // 指数重试），401 信封不标 expired（用户拿着有效登录态被当成服务器错误）。
+    // 按精确码表映射；不用泛化正则判 401（"model requires premium token" 是模型级错误）。
+    if (!httpStatus) {
+      if (ENVELOPE_429.has(code)) httpStatus = 429
+      else if (ENVELOPE_401.has(code)) httpStatus = 401
+      else if (ENVELOPE_400.has(code)) httpStatus = 400
+      else if (ENVELOPE_404.has(code)) httpStatus = 404
+      else httpStatus = 502
+    }
     const retryAfter = res.headers.get("retry-after")
-    return errorResponse(`DuMate 上游错误：${msg}`, httpStatus, CODES.upstreamError, {
-      signIn: "kept",
-      // 信封重建会丢掉原响应的 Retry-After，宿主与闸门都不知该等多久（契约：429 必透传）。
-      ...(retryAfter ? { extraHeaders: { "retry-after": retryAfter } } : {}),
-    })
+    // 信封重建会丢掉原响应的 Retry-After，宿主与闸门都不知该等多久（契约：429 必透传）。
+    const extra = retryAfter ? { extraHeaders: { "retry-after": retryAfter } } : {}
+    if (httpStatus === 429) {
+      // 与 normalize429 同一文案口径：命中欠费词，网关不会再把 429 当抖动重试。
+      return errorResponse(
+        `百度搭子 DuMate: 账号额度/余额不足，已被限流（${code || "rate_limit"}）：${msg}`,
+        429,
+        CODES.rateLimited,
+        { signIn: "kept", ...extra },
+      )
+    }
+    if (httpStatus === 401) {
+      return errorResponse(`DuMate 登录已失效：${msg}`, 401, CODES.sessionExpired, { signIn: "expired", ...extra })
+    }
+    return errorResponse(`DuMate 上游错误：${msg}`, httpStatus, CODES.upstreamError, { signIn: "kept", ...extra })
   }
   return new Response(text, { status: res.status, statusText: res.statusText, headers: decodedHeaders(res) })
 }

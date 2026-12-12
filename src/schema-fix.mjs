@@ -178,16 +178,18 @@ function normalizeToolName(raw) {
   // ASCII 非法字符保持旧口径压成 `_`（get.weather → get_weather 兼容既有调用方）；
   // 只有非 ASCII 字符（中文/emoji 等）才编码成 `_uXXXX_`，避免出现
   // 「查询天气」「查询股票」都被压成 `____` 的碰撞。
-  name = name.replace(/[^A-Za-z0-9_-]/g, (ch) => {
+  // 必须带 `u` 标志：不带标志时回调按 UTF-16 码元触发，代理对会被拆成两个 `_ud83d__ude00_`，
+  // 每个 emoji 膨胀 14 字符（更容易撞 64 截断），`cp > 0xffff` 分支也永远不可达。
+  name = name.replace(/[^A-Za-z0-9_-]/gu, (ch) => {
     const cp = ch.codePointAt(0)
     return cp <= 127
       ? "_"
       : cp <= 0xffff
         ? `_u${cp.toString(16).padStart(4, "0")}_`
-        : `_u${cp.toString(16)}_` // 天文数字码位（emoji 代理对按码位编码）
+        : `_u${cp.toString(16)}_` // 星平面字符（emoji）整码位编码，不拆代理对
   })
   if (name.length > 64) {
-    // FNV-1a 32bit，稳定且无依赖；保留前 53 位 + `_h` + 8 位 hash = 62。
+    // FNV-1a 32bit，稳定且无依赖；保留前 53 位 + `_h` + 8 位 hash = 63 字符。
     let h = 0x811c9dc5
     for (let i = 0; i < name.length; i++) {
       h ^= name.charCodeAt(i)
@@ -298,8 +300,6 @@ export function fixChatBody(bodyText) {
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools) || body.tools.length === 0) {
       delete body.tools
-      // 对象形式指向不存在的工具，必须删；字符串枚举 "none"/"auto"/"required" 合法，保留。
-      if (body.tool_choice !== undefined && typeof body.tool_choice !== "string") delete body.tool_choice
       changed = true
     } else {
       const fixedTools = []
@@ -314,8 +314,6 @@ export function fixChatBody(bodyText) {
       }
       if (!fixedTools.length) {
         delete body.tools
-        // 同上：只删对象形式的悬空引用，字符串枚举保留。
-        if (body.tool_choice !== undefined && typeof body.tool_choice !== "string") delete body.tool_choice
         changed = true
       } else {
         if (JSON.stringify(fixedTools) !== JSON.stringify(body.tools)) changed = true
@@ -331,24 +329,41 @@ export function fixChatBody(bodyText) {
   //      tool_choice 指向不存在的工具，网关 400（正是本模块要防的事故）。
   // 0.3.26：字符串形式 "none"/"auto"/"required" 是 OpenAI 合法枚举，与工具名无关，
   // 必须原样保留。旧版无差别 delete 会把 "none" 变成默认 auto → 模型越权调工具。
-  if (Array.isArray(body.tools) && body.tool_choice && typeof body.tool_choice === "object") {
-    const n = body.tool_choice?.function?.name
-    if (typeof n === "string") {
-      const norm = normalizeToolName(n)
-      const kept = body.tools.some((t) => t?.function?.name === norm)
-      if (!kept) {
+  // 0.3.27：唯一例外是「没有工具却要求 required」——"required" 的语义是「必须调用某个
+  //   工具」，tools 已被删空时它自相矛盾，网关 400，整轮请求失败。这正是本模块要消的
+  //   悬空引用，所以 tools 为空时必须删；"none"/"auto" 无工具时语义自洽，仍保留。
+  //   统一在收口处判定，避免三处分支各写一遍口径漂移。
+  {
+    const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+    const tc = body.tool_choice
+    if (tc !== undefined) {
+      if (typeof tc === "string") {
+        if (!hasTools && tc === "required") { delete body.tool_choice; changed = true }
+      } else if (!hasTools || !tc || typeof tc !== "object") {
+        // 请求里根本没有 tools（或已被删空）时，对象形式的 tool_choice 是悬空引用，
+        // 后端报未知工具（contract：无 tools 必删 tool_choice）。
         delete body.tool_choice
         changed = true
-      } else if (norm !== n) {
-        body.tool_choice = { ...body.tool_choice, function: { ...body.tool_choice.function, name: norm } }
-        changed = true
+      } else {
+        // fixTool 同时兼容 {function:{name}} 与扁平 {type,name}；tool_choice 必须同口径，
+        // 否则扁平形式原样透传成悬空引用（0.3.27 补齐，与 ①② 同一规范化函数）。
+        const flat = !tc.function && typeof tc.name === "string"
+        const n = flat ? tc.name : tc?.function?.name
+        if (typeof n === "string") {
+          const norm = normalizeToolName(n)
+          const kept = body.tools.some((t) => t?.function?.name === norm)
+          if (!kept) {
+            delete body.tool_choice
+            changed = true
+          } else if (norm !== n) {
+            body.tool_choice = flat
+              ? { ...tc, name: norm }
+              : { ...tc, function: { ...tc.function, name: norm } }
+            changed = true
+          }
+        }
       }
     }
-  } else if (body.tool_choice !== undefined && typeof body.tool_choice !== "string") {
-    // 请求里根本没有 tools（或已被删空）时，对象形式的 tool_choice 是悬空引用，
-    // 后端报未知工具。字符串枚举无此问题，原样保留。
-    delete body.tool_choice
-    changed = true
   }
 
   // ③ messages[].tool_calls[].function.arguments 必须是字符串

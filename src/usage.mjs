@@ -46,7 +46,14 @@ export function computeUsage(result) {
   // 于是 pooledTotal=0 → reported=true → usedPct=100 →「额度未知」被误报成「已用尽」，
   // 账号被路由排到队尾。只累加 total/used 都报全的 active 池；有池没报全就不求和
   // （少算 = 余额虚高、多算 = 虚报耗尽，两个方向都错，不如不报）。
-  const usable = active.filter((p) => strictNum(p.totalPoints) !== null && strictNum(p.usedPoints) !== null)
+  // 负数不是额度，是上游脏数据：`{totalPoints:-5,usedPoints:-10}` 会让 remaining 变正数
+  // （-5 - -10 = 5 → 「剩余 5 积分」）、usedPct 变负数，额度卡与路由排序全被编造值带偏。
+  // 顶层路径早就要求 topTotal/topUsed >= 0，分池路径漏了同一道闸（同语义两处不一致）。
+  const usable = active.filter((p) => {
+    const t = strictNum(p.totalPoints)
+    const u = strictNum(p.usedPoints)
+    return t !== null && t >= 0 && u !== null && u >= 0
+  })
   const pooledKnown = usable.length > 0 && usable.length === active.length
   const pooledTotal = usable.reduce((s, p) => s + strictNum(p.totalPoints), 0)
   const pooledUsed = usable.reduce((s, p) => s + strictNum(p.usedPoints), 0)
@@ -88,7 +95,9 @@ export function computeUsage(result) {
   }
 
   const reported = authoritative || pooledKnown
-  const usedPct = total > 0 ? Math.min(100, Math.round((used / total) * 10000) / 100) : 100
+  // 上下界都夹：上游报 used > total（超额消耗）时按 100% 报，负 used 兜底按 0% 报，
+  // 不把越界比率直接塞给宿主排序（used >= 98 判 spent，负值会被排到队首）。
+  const usedPct = total > 0 ? Math.max(0, Math.min(100, Math.round((used / total) * 10000) / 100)) : 100
   const windows = [reported ? {
     name: "积分余额",
     used: usedPct,

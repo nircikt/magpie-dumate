@@ -212,7 +212,15 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
       // 原实现只在成功后 +1，429/超时下实际发出 N 条却记 0 条，每日闸形同虚设。
       // 先扣再发，保证「提问 ≤ maxQueries」是发出数的硬上限，不是成功数的上限。
       state.queries += 1
-      save()
+      // 落盘失败必须停手：预扣只活在本进程内存里，重启后读回旧盘值 → 「每日 ≤10 条」
+      // 退化成「每进程 ≤10 条」，同一天可以无限重刷。宁可这条不发，也不要在
+      // 「没记账」的前提下消耗额度（writeJson 明确返回 false 不抛，旧代码丢弃了返回值）。
+      if (!save()) {
+        state.queries -= 1
+        summary.failed += 1
+        summary.notes.push("提问预算落盘失败，本次未提问")
+        continue
+      }
       try {
         const wait = Math.max(1_000, Math.min(TASK_LIMITS.chatTimeoutMs, deadline - Date.now()))
         await withTimeout(
