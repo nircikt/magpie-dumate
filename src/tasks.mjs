@@ -101,6 +101,9 @@ function loadState(file, day) {
 
 /** 网关提问（任务只需行为发生）：stream 读完丢弃，不保存正文。 */
 async function sendTaskQuery({ fetchImpl, bearer, query, deviceId, deadlineMs, model }) {
+  // deadline 已过：连请求都不发（旧版靠 askWithFallback 的候选循环守卫，
+  // 改成单模型后必须把守卫下沉到这里，否则僵尸提问会从后门回来）。
+  if (Date.now() >= deadlineMs) throw Object.assign(new Error("任务提问预算已耗尽"), { code: "deadline", status: 504 })
   const remainMs = Math.max(1_000, deadlineMs - Date.now())
   const res = await fetchImpl(`${GATEWAY_BASE}/chat/completions`, {
     method: "POST",
@@ -141,26 +144,14 @@ async function sendTaskQuery({ fetchImpl, bearer, query, deviceId, deadlineMs, m
   }
 }
 
-/** 代答模型候选：首选便宜档，429/不可用时按序回退（可用模型因账号限流而不同）。 */
-const TASK_MODEL_CANDIDATES = ["deepseek-v41-flash", "model-text", "qwen4-max"]
-
-/** 用候选模型逐个尝试提问；全部失败抛最后一个错误。 */
-async function askWithFallback({ fetchImpl, bearer, query, deviceId, deadlineMs }) {
-  let lastError
-  for (const model of TASK_MODEL_CANDIDATES) {
-    // 外层 withTimeout 已超时返回后，本循环若继续就会再发未计数的提问（僵尸扣费）。
-    // 每个候选前查预算，到点即停。
-    if (Date.now() >= deadlineMs) break
-    try {
-      await sendTaskQuery({ fetchImpl, bearer, query, deviceId, deadlineMs, model })
-      return model
-    } catch (e) {
-      lastError = e
-      if (e?.status === 401) throw e // 登录失效不重试
-    }
-  }
-  throw lastError ?? new Error("任务提问失败")
-}
+/**
+ * 代答模型：只用显式指定的免费档，不再按候选逐个重试。
+ *
+ * 旧版 TASK_MODEL_CANDIDATES + askWithFallback 在 429/5xx 时会把同一条 query
+ * 任务连发三个模型——429 是账号级限流，换模型只会再撞两次；而且 state.queries
+ * 只在「成功」后 +1，失败发出的请求不计数，README 承诺的「提问 ≤10 条」
+ * 实际可放大到 30 条。改为单模型 + 请求前预扣预算，彻底消除僵尸提问。
+ */
 
 /**
  * 每日任务板：列任务 → 按奖励优先级完成 → 返回汇总。
@@ -206,15 +197,18 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
 
     if (kind === "query") {
       if (state.queries >= maxQueries || !task.query) { summary.skipped += 1; continue }
+      // 预算预扣：请求发出即占一条，失败不回滚。
+      // 原实现只在成功后 +1，429/超时下实际发出 N 条却记 0 条，每日闸形同虚设。
+      // 先扣再发，保证「提问 ≤ maxQueries」是发出数的硬上限，不是成功数的上限。
+      state.queries += 1
       try {
         const bearer = await tokenManager.getBearer(creds)
         const wait = Math.max(1_000, Math.min(TASK_LIMITS.chatTimeoutMs, deadline - Date.now()))
         await withTimeout(
-          askWithFallback({ fetchImpl, bearer, query: task.query, deviceId, deadlineMs: Date.now() + wait }),
+          sendTaskQuery({ fetchImpl, bearer, query: task.query, deviceId, deadlineMs: Date.now() + wait, model: freeTaskModel }),
           wait,
           "task query",
         )
-        state.queries += 1
         summary.queried += 1
       } catch {
         summary.failed += 1
@@ -252,4 +246,4 @@ export async function runDailyTasks({ api, fetchImpl = fetch, creds, tokenManage
   return summary
 }
 
-export const _internal = { askWithFallback, sendTaskQuery, classifyTask }
+export const _internal = { sendTaskQuery, classifyTask }

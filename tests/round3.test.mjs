@@ -139,19 +139,19 @@ test("B1 cdpCookies：握手后 socket 立刻关闭也必须拒绝（close 落�
   }
 })
 
-// ── T3：任务提问预算到点后不得再发候选请求 ─────────────────────
-test("T3 askWithFallback：deadline 已过 → 一个候选都不发（防僵尸扣费）", async () => {
+// ── T3：任务提问 deadline 已过，一个请求都不发 ─────────────────
+test("T3 sendTaskQuery：deadline 已过 → 零请求（防僵尸扣费）", { timeout: 10000 }, async () => {
   let calls = 0
   await assert.rejects(
-    () => tasksInternal.askWithFallback({
+    () => tasksInternal.sendTaskQuery({
       fetchImpl: async () => { calls += 1; return new Response("", { status: 500 }) },
       bearer: "b", query: "q", deviceId: "d",
-      deadlineMs: Date.now() - 1,
+      deadlineMs: Date.now() - 1, model: "only-model",
     }),
+    (e) => e?.code === "deadline",
   )
-  assert.equal(calls, 0, "外层 withTimeout 已返回后，候选循环必须停发")
+  assert.equal(calls, 0, "预算已过：连 fetch 都不能发")
 })
-
 // ── DR1：draw consolePostRaw 与 console-api 同纪律 ─────────────
 const drawCreds = { cookieHeader: "bce-sessionid=x", csrftoken: "csrf-1", uid: "u" }
 

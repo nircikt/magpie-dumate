@@ -119,42 +119,78 @@ test("sendTaskQuery: 200 无 body 视为行为已发生，直接返回", { timeo
   })
   assert.equal(r, undefined)
 })
-test("sendTaskQuery: 已过 deadline 立即停读并 cancel", { timeout: 10000 }, async () => {
-  const res = streamRes(["data: x\n\n"])
-  await _internal.sendTaskQuery({
-    fetchImpl: async () => res,
-    bearer: "t", query: "q", deviceId: "", deadlineMs: Date.now() - 10, model: "m",
-  })
-  assert.equal(res._reader.reads, 0)
-  assert.equal(res._reader.cancelled, true)
-})
-
-// ═══════════ tasks.mjs 156-162：askWithFallback ═══════════
-test("askWithFallback: 首选 500 → 次候选成功", { timeout: 10000 }, async () => {
-  let calls = 0
-  const model = await _internal.askWithFallback({
-    fetchImpl: async (_url, init) => {
-      calls += 1
-      const m = JSON.parse(init.body).model
-      return m === "deepseek-v41-flash" ? { ok: false, status: 500 } : streamRes(["data: [DONE]\n\n"])
-    },
-    bearer: "t", query: "q", deviceId: "", deadlineMs: Date.now() + 5000,
-  })
-  assert.equal(model, "model-text")
-  assert.equal(calls, 2)
-})
-test("askWithFallback: 401 登录失效立即抛，不再试后续候选", { timeout: 10000 }, async () => {
+test("sendTaskQuery: 已过 deadline → 零请求（预算硬闸）", { timeout: 10000 }, async () => {
   let calls = 0
   await assert.rejects(
-    _internal.askWithFallback({
+    _internal.sendTaskQuery({
+      fetchImpl: async () => { calls += 1; return streamRes(["n\n"]) },
+      bearer: "t", query: "q", deviceId: "", deadlineMs: Date.now() - 10, model: "m",
+    }),
+    (e) => e?.code === "deadline",
+  )
+  assert.equal(calls, 0)
+})
+// ═══════════ tasks.mjs sendTaskQuery：单模型，不再按候选回退 ═══════════
+test("sendTaskQuery: 显式 model 决定请求体，不再换候选", { timeout: 10000 }, async () => {
+  let calls = 0
+  const models = []
+  await _internal.sendTaskQuery({
+    fetchImpl: async (_url, init) => {
+      calls += 1
+      models.push(JSON.parse(init.body).model)
+      return streamRes(["n\n"])
+    },
+    bearer: "t", query: "q", deviceId: "", deadlineMs: Date.now() + 5000, model: "only-model",
+  })
+  assert.equal(calls, 1)
+  assert.deepEqual(models, ["only-model"])
+})
+test("sendTaskQuery: 401 登录失效直接抛", { timeout: 10000 }, async () => {
+  let calls = 0
+  await assert.rejects(
+    _internal.sendTaskQuery({
       fetchImpl: async () => { calls += 1; return { ok: false, status: 401 } },
-      bearer: "t", query: "q", deviceId: "", deadlineMs: Date.now() + 5000,
+      bearer: "t", query: "q", deviceId: "", deadlineMs: Date.now() + 5000, model: "only-model",
     }),
     (e) => e.status === 401,
   )
   assert.equal(calls, 1)
 })
-
+// 0.3.25 回归：429 是账号级限流，旧版 askWithFallback 换三个模型各发一条，
+// 且 state.queries 只在成功后 +1 → 每日 10 条闸实际可放大到 30 条。
+test("0.3.25: 429 只发一次请求，不换候选模型", { timeout: 10000 }, async () => {
+  let calls = 0
+  await assert.rejects(
+    _internal.sendTaskQuery({
+      fetchImpl: async () => { calls += 1; return { ok: false, status: 429 } },
+      bearer: "t", query: "q", deviceId: "", deadlineMs: Date.now() + 5000, model: "only-model",
+    }),
+    (e) => e.status === 429,
+  )
+  assert.equal(calls, 1, "429 必须立即停手；再发就是僵尸扣费")
+})
+test("0.3.25: query 预算按发出数预扣，失败也不回滚", { timeout: 10000 }, async () => {
+  const tasks = Array.from({ length: 3 }, (_, i) => ({
+    task_id: 100 + i, task_type: "QUERY_INPUT", repeat_count: 1, completed_count: 0,
+    query: "q", reward_points: 10,
+  }))
+  const api = fakeApi({
+    post: {
+      [TASK_PATHS.tasks]: groupsOf(...tasks),
+      [TASK_PATHS.complete]: { reward_points: 10 },
+    },
+  })
+  let calls = 0
+  const r = await runDailyTasks({
+    api, creds: { uid: uid("q-budget-0325") }, maxQueries: 2,
+    fetchImpl: async () => { calls += 1; return { ok: false, status: 429 } },
+    tokenManager: { getBearer: async () => "tok" }, deviceId: "dev",
+  })
+  assert.equal(calls, 2, "三条任务、预算 2：只发两条请求，第三条必须被硬闸拦下")
+  assert.equal(r.failed, 2)
+  assert.equal(r.skipped >= 1, true)
+  assert.equal(r.queried, 0)
+})
 // ═══════════ tasks.mjs 210-226 / 249-250：runDailyTasks 失败路径 ═══════════
 test("runDailyTasks: QUERY_INPUT 成功 → queried/completed 计数", { timeout: 10000 }, async () => {
   const api = fakeApi({
