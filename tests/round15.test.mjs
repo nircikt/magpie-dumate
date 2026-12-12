@@ -119,9 +119,10 @@ test("R15-4 used>total（超额消耗）→ 100%，remaining 0，不出现负余
   assert.equal(u.note, "剩余 0 积分")
 })
 
-test("R15-4 usedPct 绝不出现负数（下界夹 0）", () => {
-  // 用合法池把 total 抬高、再用一个负数池制造负 used 是不可能的（负数池被过滤），
-  // 这里直接验证 0/0 与正常值边界。
+test("R15-4 usedPct 边界：0/0 与正常值（负 used 被上游闸挡住，不靠下界夹）", () => {
+  // 负 used 进不了权威路径：顶层 topUsed>=0、分池 usable>=0 两道闸已挡（上面两条测）。
+  // 因此 usedPct 里不需要 Math.max(0,...) 死分支——变异测试已证实删掉它全量仍绿，
+  // 这里只钉住真正可达的 0/0 与正常值边界，避免给出「下界被测试覆盖」的假象。
   const zero = computeUsage({ totalPoints: 0, usedPoints: 0 })
   assert.equal(zero.windows[0].used, 100)
   assert.equal(zero.note, "剩余 0 积分")

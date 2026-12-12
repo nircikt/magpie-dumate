@@ -95,9 +95,11 @@ export function computeUsage(result) {
   }
 
   const reported = authoritative || pooledKnown
-  // 上下界都夹：上游报 used > total（超额消耗）时按 100% 报，负 used 兜底按 0% 报，
-  // 不把越界比率直接塞给宿主排序（used >= 98 判 spent，负值会被排到队首）。
-  const usedPct = total > 0 ? Math.max(0, Math.min(100, Math.round((used / total) * 10000) / 100)) : 100
+  // 上界必须夹：上游报 used > total（超额消耗）时按 100% 报，不把越界比率塞给宿主排序。
+  // 下界不在这里夹：total/used 进入权威路径前，顶层（topTotal/topUsed >= 0）与分池
+  // （usable 的 >=0）都已挡住负数，Math.max(0,...) 是不可达的死分支；留着只会制造
+  // 「有防御」的错觉，并让变异测试出现假绿（删掉它全量测试仍 484/484）。
+  const usedPct = total > 0 ? Math.min(100, Math.round((used / total) * 10000) / 100) : 100
   const windows = [reported ? {
     name: "积分余额",
     used: usedPct,
