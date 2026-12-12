@@ -7,14 +7,10 @@ import { drawLoop } from "./draw.mjs"
 import { runDailyTasks } from "./tasks.mjs"
 import { claimNewUserBenefit } from "./newuser.mjs"
 import { isPermanentFailure } from "./console-api.mjs"
+import { num } from "./num-util.mjs"
 
 const INFO_PATH = "/api/dumate/points/loginBonusInfo"
 const BONUS_PATH = "/api/dumate/points/loginBonus"
-
-function num(value) {
-  const n = Number(value)
-  return Number.isFinite(n) ? n : 0
-}
 
 export function createCheckin(deps) {
   return async function checkin(getAuth) {

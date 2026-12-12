@@ -208,12 +208,6 @@ async function freePort() {
   })
 }
 
-async function getJson(url, timeoutMs = 5000) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
-}
-
 function cdpSend(ws, id, method, params = {}, timeoutMs = 5_000) {
   return new Promise((resolve, reject) => {
     let done = false

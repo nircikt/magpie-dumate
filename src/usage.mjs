@@ -6,6 +6,7 @@ const QUOTA_PATH = "/api/dumate/points/quota_overview"
 const QUOTA_QUERY = { timezone: "Asia/Shanghai", clientType: "desktop", ignoreLoginBonus: "true" }
 
 import { cookieFingerprint } from "./cookie.mjs"
+import { num, strictNullableNum as strictNum } from "./num-util.mjs"
 
 const PLAN_NAMES = {
   plan_experience: "体验版",
@@ -14,21 +15,6 @@ const PLAN_NAMES = {
   plan_ultra: "Dumate Ultra",
 }
 const PLAN_RANK = { plan_experience: 0, plan_pro: 1, plan_max: 2, plan_ultra: 3 }
-
-function num(value) {
-  const n = Number(value)
-  return Number.isFinite(n) ? n : 0
-}
-
-/** 厂商「没报」与「报了 0」必须分开：null/undefined/布尔/数组/空白串一律 null。
- *  Number(null)===0 会把显式 null 当成「已用 0」，额度卡虚高、快耗尽账号被排到队首。 */
-function strictNum(value) {
-  if (value === null || value === undefined) return null
-  if (typeof value === "boolean" || typeof value === "object") return null
-  if (typeof value === "string" && !value.trim()) return null
-  const n = Number(value)
-  return Number.isFinite(n) ? n : null
-}
 
 export function fmtPoints(value) {
   return String(Math.round(num(value) * 100) / 100)
@@ -132,6 +118,16 @@ export function computeUsage(result) {
 export function createUsage(deps) {
   const cache = (globalThis.__magpieDumateUsageCache ??= new Map())
   const inflight = (globalThis.__magpieDumateUsageInflight ??= new Map())
+  // 惰性清扫：缓存/单飞表挂 globalThis 跨宿主实例复用，条目只增不减会随账号数
+  // 单向膨胀。每次查询顺手清掉过期缓存条目；inflight 由 finally 自行删除，
+  // 只有宿主异常中断留下的孤儿需要一并兜底。
+  let lastSweep = 0
+  const sweep = (now) => {
+    if (now - lastSweep < 60_000) return
+    lastSweep = now
+    for (const [k, v] of cache) if (v.at <= now) cache.delete(k)
+    for (const [k, p] of inflight) if (p?.__dumateSettled) inflight.delete(k)
+  }
   return async function usage(getAuth) {
     let auth
     try {
@@ -146,6 +142,7 @@ export function createUsage(deps) {
     // auth-store/CLI 已用完整 cookieFingerprint 区分空 uid 账号，这里同口径。
     const key = creds.uid || cookieFingerprint(creds.cookieHeader)
     const now = Date.now()
+    sweep(now)
     const hit = cache.get(key)
     if (hit && now < hit.at) {
       if (hit.value) return hit.value
@@ -169,6 +166,7 @@ export function createUsage(deps) {
         cache.set(key, { at: Date.now() + 5_000, error: err })
         return err
       } finally {
+        p.__dumateSettled = true
         inflight.delete(key)
       }
     })()

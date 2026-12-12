@@ -16,6 +16,7 @@ import { join } from "node:path"
 import { GATEWAY_BASE, CHAT_UA, CLIENT_VERSION } from "./context.mjs"
 import { readJson, writeJson } from "./store.mjs"
 import { isPermanentFailure } from "./console-api.mjs"
+import { num, strictNum } from "./num-util.mjs"
 
 const ACTIVITY = "/api/dumate/activity"
 export const TASK_PATHS = Object.freeze({
@@ -83,22 +84,7 @@ export function withTimeout(promise, ms, label) {
   })
 }
 
-function num(value) {
-  const n = Number(value)
-  return Number.isFinite(n) ? n : 0
-}
 
-/** 奖励数值严格归一：Number(true)===1、Number([])===0、Number("  ")===0 都会编造奖励。
- *  上游回 {reward_points:true} 时汇总会报「+1 积分」并直接展示给用户（契约 O5）。
- *  与 usage.mjs strictNum / newuser.mjs 同口径；宽松 num 只用于排序等非上报场景。 */
-function strictNum(value) {
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0
-  if (typeof value === "string" && value.trim() !== "") {
-    const n = Number(value)
-    return Number.isFinite(n) ? n : 0
-  }
-  return 0
-}
 
 function stateFile(uid) {
   const safe = String(uid ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "anonymous"
