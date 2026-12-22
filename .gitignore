@@ -4,6 +4,12 @@ node_modules/
 .DS_Store
 Thumbs.db
 
+# 测试夹具与本地临时产物（不得入库）
+fakebin/
+pf86/
+empty/
+home/
+dumate-login-*
+
 probe*.mjs
 sweep*.mjs
-

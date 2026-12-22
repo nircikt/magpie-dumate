@@ -4,7 +4,7 @@
 //   1) module.registerHooks 把 repo 模块看到的 node:child_process / node:fs 重定向到
 //      本目录上层的 fake-*.mjs（默认全量委托真实实现，仅按 globalThis.__cov* 开关改道）。
 //   2) globalThis.WebSocket / globalThis.fetch 按测试临时替换为确定性假实现。
-//   3) USERPROFILE/HOME 在 dynamic import 之前指向本临时目录的 home fixture。
+//   3) USERPROFILE/HOME 在 dynamic import 之前指向 mkdtemp 临时 home fixture（仓库零写入）。
 // 每个 test 均带 { timeout: 10000 }，无人值守可跑完。
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
@@ -56,8 +56,9 @@ registerHooks({
   },
 })
 
-// ── home fixture（先于 dynamic import）──────────────────────────────────────
-const home = join(W, "home")
+// ── home fixture（先于 dynamic import；全部落在系统临时目录，绝不污染仓库）──
+const fixtureRoot = mkdtempSync(join(tmpdir(), "cov-browser-root-"))
+const home = join(fixtureRoot, "home")
 mkdirSync(home, { recursive: true })
 process.env.USERPROFILE = home
 process.env.HOME = home
@@ -65,20 +66,20 @@ process.env.HOME = home
 const BL = await import(pathToFileURL(join(REPO, "src", "browser-login.mjs")).href)
 const D = await import(pathToFileURL(join(REPO, "src", "desktop.mjs")).href)
 
-// ── fixtures ────────────────────────────────────────────────────────────────
-const fakebin = join(W, "fakebin")
+// ── fixtures（仓库零写入：fakebin/pf86/empty 全在临时根下）──────────────────
+const fakebin = join(fixtureRoot, "fakebin")
 mkdirSync(fakebin, { recursive: true })
 const fakeChrome = join(fakebin, "chrome.exe")
 writeFileSync(fakeChrome, "MZ fake")
-const pf86 = join(W, "pf86")
+const pf86 = join(fixtureRoot, "pf86")
 const fakeEdge = win32.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe")
 mkdirSync(win32.dirname(fakeEdge), { recursive: true })
 writeFileSync(fakeEdge, "MZ fake")
-const emptyDir = join(W, "empty")
+const emptyDir = join(fixtureRoot, "empty")
 mkdirSync(emptyDir, { recursive: true })
 const scratch = mkdtempSync(join(tmpdir(), "cov-browser-scratch-"))
 
-const temps = [scratch, fakeDir]
+const temps = [scratch, fakeDir, fixtureRoot]
 after(() => {
   for (const d of temps) { try { realRmSync(d, { recursive: true, force: true }) } catch {} }
   delete globalThis.__covExecFileSync
@@ -343,10 +344,11 @@ test("A9 browserCandidates：win32 注册表+固定路径+去重 / darwin / linu
   assert.ok(mac.every((b) => b.path.startsWith("/Applications/")))
 
   const lin = BL.browserCandidates({ platform: "linux", env: { HOME: "/home/u" } })
+  // P2-12：Linux 走 PATH / 真实安装路径，不再用 ~/.config/*/chrome 伪路径。
   assert.deepEqual(lin.map((b) => b.path), [
-    posix.join("/home/u", ".config/google-chrome/chrome"),
-    posix.join("/home/u", ".config/chromium/chrome"),
-    posix.join("/home/u", ".config/microsoft-edge/msedge"),
+    "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium",
+    "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge", "/usr/bin/brave-browser",
+    "/usr/bin/vivaldi", "/usr/bin/opera", "/opt/google/chrome/chrome", "/snap/bin/chromium",
   ])
 })
 

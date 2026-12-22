@@ -5,7 +5,7 @@
 import { spawn, execFileSync } from "node:child_process"
 import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, posix, win32 } from "node:path"
+import { delimiter, join, posix, win32 } from "node:path"
 import { createServer } from "node:net"
 
 const WIN_EXES = [
@@ -50,9 +50,36 @@ const CHROMIUM_EXES = new Set([
   "qqbrowser.exe", "brave.exe", "vivaldi.exe", "opera.exe", "sogouexplorer.exe", "2345explorer.exe",
   "liebao.exe", "maxthon.exe", "ucbrowser.exe", "quark.exe",
 ])
+const LINUX_CHROMIUM_BINS = [
+  "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+  "microsoft-edge", "brave-browser", "brave", "vivaldi-stable", "vivaldi", "opera",
+]
 export function isChromiumExe(path) {
   const base = String(path ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? ""
   return CHROMIUM_EXES.has(base)
+}
+
+function defaultWhich(name) {
+  try {
+    return execFileSync("which", [name], { encoding: "utf8", timeout: 2_000, windowsHide: true }).trim()
+  } catch {
+    return ""
+  }
+}
+
+/** which/command -v 优先；再按 PATH 逐目录扫，完全不依赖 ~/.config 里的伪可执行路径。 */
+function whichOnPath(name, { env, exists, which }) {
+  try {
+    const p = String(which(name) ?? "").trim()
+    if (p && exists(p)) return p
+  } catch {}
+  const pathValue = env.PATH || ""
+  for (const dir of pathValue.split(delimiter || ":")) {
+    if (!dir) continue
+    const p = posix.join(dir, name)
+    if (exists(p)) return p
+  }
+  return ""
 }
 
 function regValue(key, value = "/ve") {
@@ -113,7 +140,7 @@ export function defaultBrowser({ platform = process.platform, lookup = registryA
   return null
 }
 
-export function browserCandidates({ platform = process.platform, env = process.env, lookup = registryAppPath } = {}) {
+export function browserCandidates({ platform = process.platform, env = process.env, lookup = registryAppPath, exists = existsSync, which = defaultWhich } = {}) {
   const h = env.HOME || env.USERPROFILE || ""
   const local = env.LOCALAPPDATA || ""
   const roaming = env.APPDATA || ""
@@ -161,11 +188,24 @@ export function browserCandidates({ platform = process.platform, env = process.e
     ].map(([name, path]) => ({ name, path }))
   }
 
-  return [
-    ["Chrome", posix.join(h, ".config/google-chrome/chrome")],
-    ["Chromium", posix.join(h, ".config/chromium/chrome")],
-    ["Edge", posix.join(h, ".config/microsoft-edge/msedge")],
-  ].map(([name, path]) => ({ name, path }))
+  const list = []
+  for (const bin of LINUX_CHROMIUM_BINS) {
+    const p = whichOnPath(bin, { env, exists, which })
+    if (p) add(list, bin, p)
+  }
+  for (const [name, path] of [
+    ["Chrome", "/usr/bin/google-chrome"],
+    ["Chrome", "/usr/bin/google-chrome-stable"],
+    ["Chromium", "/usr/bin/chromium"],
+    ["Chromium", "/usr/bin/chromium-browser"],
+    ["Edge", "/usr/bin/microsoft-edge"],
+    ["Brave", "/usr/bin/brave-browser"],
+    ["Vivaldi", "/usr/bin/vivaldi"],
+    ["Opera", "/usr/bin/opera"],
+    ["Chrome", "/opt/google/chrome/chrome"],
+    ["Chromium", "/snap/bin/chromium"],
+  ]) add(list, name, path)
+  return dedupe(list)
 }
 
 function dedupe(list) {
@@ -181,7 +221,7 @@ function dedupe(list) {
 export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync, lookup = registryAppPath, readReg } = {}) {
   const def = defaultBrowser({ platform, lookup, exists, ...(readReg ? { readReg } : {}) })
   if (def && isChromiumExe(def.path)) return def
-  return browserCandidates({ platform, env, lookup }).find((b) => exists(b.path)) ?? null
+  return browserCandidates({ platform, env, lookup, exists }).find((b) => exists(b.path)) ?? null
 }
 
 export function selectCookies(cookies, names) {
@@ -194,6 +234,12 @@ export function selectCookies(cookies, names) {
     found[c.name] = c.value
   }
   return { header: Object.entries(found).map(([k, v]) => `${k}=${v}`).join("; "), found }
+}
+
+/** 登录链路真正使用的会话 cookie 选择：统一走 selectCookies，避免它只剩测试入口。 */
+export const SESSION_COOKIE_NAMES = ["bce-sessionid", "bce-long-term-sessionid"]
+export function requiredSessionCookies(cookies) {
+  return selectCookies(cookies, SESSION_COOKIE_NAMES)
 }
 
 async function freePort() {

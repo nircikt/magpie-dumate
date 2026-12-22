@@ -233,7 +233,7 @@ test("rewriteChatBody：纯工具 assistant content:'' → null (566-568)", { ti
 
 test("rewriteChatBody：远程图片下载内联 (570-585)", { timeout: 10000 }, async () => {
   const b = JSON.stringify({ model: "m", messages: [{ role: "user", content: [{ type: "text", text: "hi" }, { type: "image_url", image_url: { url: "https://x/a.png" } }] }] })
-  const out = await rewriteChatBody(b, { fetchImpl: async () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } }) })
+  const out = await rewriteChatBody(b, { allowRemoteImages: true, fetchImpl: async () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } }) })
   assert.ok(out.changed)
   assert.match(JSON.parse(out.text).messages[0].content[1].image_url.url, /^data:image\/png;base64,/)
 })

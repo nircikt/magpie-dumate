@@ -1,6 +1,6 @@
 {
   "name": "magpie-dumate",
-  "version": "0.3.28",
+  "version": "0.3.30",
   "description": "magpie / OpenCode provider plugin for Baidu DuMate (百度搭子): cookie login with self-healing auth backup, gateway chat, live model catalog and daily check-in.",
   "type": "module",
   "main": "./index.mjs",
@@ -30,6 +30,11 @@
     "checkin"
   ],
   "license": "MIT",
+  "repository": "github:nircikt/magpie-dumate",
+  "bugs": {
+    "url": "https://github.com/nircikt/magpie-dumate/issues"
+  },
+  "homepage": "https://github.com/nircikt/magpie-dumate#readme",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
   },
@@ -40,6 +45,7 @@
   },
   "scripts": {
     "test": "node --test --test-reporter=tap \"tests/**/*.test.mjs\"",
-    "check": "node --check index.mjs && node --check scripts/cli.mjs && node --test --test-reporter=tap \"tests/**/*.test.mjs\""
+    "check": "node --check index.mjs && node --check scripts/cli.mjs && node --test --test-reporter=tap \"tests/**/*.test.mjs\"",
+    "verify-release": "node scripts/verify-release.mjs"
   }
 }

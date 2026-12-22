@@ -16,27 +16,162 @@ export const CONSOLE_BASE = "https://console.bce.baidu.com"
 /** 备用 token 发行 host（仅网络错误/5xx 切换） */
 export const WEB_BASES = ["https://dumate.baidu.com", "https://www.dumate.cn"]
 
-/** 客户端版本号（console 头 dumate-version，抓包原样） */
+/** 客户端版本号基线（console 头 dumate-version，抓包原样）。
+ *  运行时实际值由 clientVersion() 决定（env 覆盖 + /client-version 协商 min）。 */
 export const CLIENT_VERSION = "1.0.100"
 
-/** 完整构建版本（网关 UA） */
+/*** 上游 /client-version 协商得到的 min 保存到 globalThis 的键（跨模块共享，不落盘）。 */
+export const CLIENT_VERSION_MIN_GLOBAL = "__MAGPIE_CLIENT_VERSION_MIN__"
+
+/** 官方 /client-version 候选地址（可用 MAGPIE_DUMATE_CLIENT_VERSION_URL 覆盖）。 */
+export const CLIENT_VERSION_URLS = [
+  "https://dumate.baidu.com/client-version",
+  "https://dumate-svc.baidu.com/client-version",
+]
+
+const APP_BUILD_SUFFIX = "585"
+
+/** 版本号比较：数字段按数值，数字段优先于非数字段（1.0.100 > 1.0.100-beta）。 */
+export function compareVersions(a, b) {
+  const parts = (v) => String(v ?? "").trim().split(/[._-]/).map((s) => (/^\d+$/.test(s) ? Number(s) : s))
+  const x = parts(a)
+  const y = parts(b)
+  const n = Math.max(x.length, y.length)
+  for (let i = 0; i < n; i += 1) {
+    const p = x[i] ?? 0
+    const q = y[i] ?? 0
+    if (p === q) continue
+    if (typeof p === "number" && typeof q === "number") return p < q ? -1 : 1
+    if (typeof p === "number") return 1
+    if (typeof q === "number") return -1
+    return String(p) < String(q) ? -1 : 1
+  }
+  return 0
+}
+
+function validVersion(v) {
+  return typeof v === "string" && /^[0-9A-Za-z._-]{1,32}$/.test(v) && /\d/.test(v)
+}
+
+/** 读取已协商的 min（无协商返回 null）。 */
+export function negotiatedClientVersionMin() {
+  const v = globalThis?.[CLIENT_VERSION_MIN_GLOBAL]
+  return validVersion(v) ? v : null
+}
+
+/** 运行时客户端版本：环境变量覆盖 + 上游协商 min，取 max(本地基线, min)；
+ *  非法值回落常量。不强冒 latest（latest 只代表官方最新，不代表本插件所需最低版本）。 */
+export function clientVersion() {
+  const v = String(process.env.MAGPIE_DUMATE_CLIENT_VERSION ?? "").trim()
+  const local = validVersion(v) ? v : CLIENT_VERSION
+  const min = negotiatedClientVersionMin()
+  return min && compareVersions(local, min) < 0 ? min : local
+}
+
+/** 读取官方 /client-version 的 min 并存 globalThis，返回生效版本 max(本地基线, min)。
+ *  网络/状态/解包失败一律 best-effort 保留本地基线，不抛错阻断请求。 */
+export async function negotiateClientVersion(fetchImpl = fetch) {
+  const envUrl = String(process.env.MAGPIE_DUMATE_CLIENT_VERSION_URL ?? "").trim()
+  const urls = envUrl ? [envUrl] : CLIENT_VERSION_URLS
+  const pickMin = (j) => {
+    const root = j && typeof j === "object" ? j : {}
+    const scopes = [root, root.data, root.result].filter((x) => x && typeof x === "object")
+    for (const s of scopes) {
+      for (const k of ["min", "minVersion", "min_version", "minimum", "minimumVersion", "minimum_version"]) {
+        if (validVersion(s[k])) return s[k]
+      }
+    }
+    return null
+  }
+  for (const url of urls) {
+    let res
+    try {
+      res = await fetchImpl(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(5_000),
+      })
+      if (!res || res.status < 200 || res.status >= 300) {
+        try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+        continue
+      }
+      // 有界读取（64KB）+ finally cancel，避免异常大响应吃内存或泄漏连接。
+      const reader = res.body?.getReader?.()
+      let text
+      try {
+        if (reader) {
+          const chunks = []
+          let total = 0
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value?.byteLength ?? 0
+            if (total > 64 * 1024) throw new Error("client-version body too large")
+            chunks.push(Buffer.from(value))
+          }
+          text = Buffer.concat(chunks).toString("utf8")
+        } else {
+          text = await res.text()
+        }
+      } finally {
+        try { reader?.cancel?.()?.catch?.(() => {}) } catch {}
+        try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+      }
+      const min = pickMin(JSON.parse(text))
+      // 只认 min，绝不把 latest 当成必需版本（不强冒 latest）。
+      if (min) {
+        globalThis[CLIENT_VERSION_MIN_GLOBAL] = min
+        return clientVersion()
+      }
+    } catch {
+      try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+    }
+  }
+  return clientVersion()
+}
+
+/** 完整构建版本基线（网关 UA；动态版本请用 appVersion()） */
 export const APP_VERSION = "1.0.100.585"
+
+/** 动态完整构建版本：尾段跟随 clientVersion() 的低三位（如 1.0.105 → 1.0.105.585）。 */
+export function appVersion() {
+  const v = clientVersion()
+  const tail = /^(\d+\.\d+\.\d+)/.exec(v)?.[1]
+  return tail ? `${tail}.${APP_BUILD_SUFFIX}` : `${v}.${APP_BUILD_SUFFIX}`
+}
+
+export function gatewayUa() {
+  return `DumateApp/${appVersion()}`
+}
+
+export function chatUa() {
+  return `Go-http-client/1.1 ai-sdk/provider-utils/3.0.20 runtime/bun/1.3.14 DumateApp/${appVersion()}`
+}
+
+export function desktopUa() {
+  return DESKTOP_UA.replace(/qianfan-desktop-app\/[0-9A-Za-z._-]+/, `qianfan-desktop-app/${clientVersion()}`)
+}
+
+export function dumateUa() {
+  return DUMATE_UA.replace(/DuMate\/[0-9A-Za-z._-]+/, `DuMate/${clientVersion()}`)
+}
 
 /** 发行渠道号（X-Dumate-Channel） */
 export const CHANNEL = "1064598n"
 
-/** 桌面客户端 UA（console API 用） */
+/** 桌面客户端 UA 基线（console API 用；动态版本请用 desktopUa()） */
 export const DESKTOP_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) qianfan-desktop-app/1.0.100 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
 
-/** DuMate 品牌 UA（图片下载等渲染栈用） */
+/** DuMate 品牌 UA 基线（图片下载等渲染栈用；动态版本请用 dumateUa()） */
 export const DUMATE_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.100 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
 
-/** 网关 UA（GET /models 用） */
+/** 网关 UA 基线（GET /models 用；动态版本请用 gatewayUa()） */
 export const GATEWAY_UA = "DumateApp/1.0.100.585"
 
-/** 聊天 UA（POST /chat/completions 用，抓包原样） */
+/** 聊天 UA 基线（POST /chat/completions 用，抓包原样；动态版本请用 chatUa()） */
 export const CHAT_UA =
   "Go-http-client/1.1 ai-sdk/provider-utils/3.0.20 runtime/bun/1.3.14 DumateApp/1.0.100.585"
 
@@ -76,6 +211,9 @@ export const BROWSER_SESSION_TTL_MS = 7 * 24 * 60 * 60_000
 export const DEFAULT_MAX_TOKENS = 32_768
 
 /** 静态兜底模型表（未登录/目录失败时用；登录后 live 目录替换）。
+ *  limit 全部为「静态保守兜底，非实测上限」：未逐模型实测 output 时一律取 32768
+ *  （与 DEFAULT_MAX_TOKENS 一致），context 可疑的 1,048,576 族保守取同族 128000，
+ *  避免 live 失败回退时 max_tokens 钳到 1M 触发上游 400。
  *  2026-12-11 第四轮校正（逐个 id 实测最小 chat 请求）：移除网关回 400「required headers
  *  invalid」的死模型 BG-6-S/6.1-S/6.2-A/6.2-S、minimax-m4（/models 里有但 OpenAI 兼容聊天
  *  路径被拒，官方客户端走专有协议）；补入实测 200 可用的 kimi-k3、qwen3.8-max、qwen38-flash、
@@ -83,16 +221,16 @@ export const DEFAULT_MAX_TOKENS = 32_768
  *  上游无任何 GPT 系列（gpt-4o 实测 404 invalid_model）。行末输入模态按 live 实测，收图/视频
  *  的模型 attachment 必须为真，否则兜底时静默关图片能力。 */
 export const MODELS = [
-  ["deepseek-v41-flash", "DeepSeek-V4.1 Flash", 1_000_000, 384_000, true, ["text", "image"]],
-  ["deepseek-v4-pro", "DeepSeek-V4 Pro", 1_000_000, 384_000, true, ["text"]],
-  ["kimi-k31", "Kimi K3.1", 1_048_576, 128_000, true, ["text", "image", "video"]],
-  ["kimi-k3", "Kimi K3", 1_048_576, 1_048_576, false, ["text", "image", "video"]],
-  ["qwen4-max", "Qwen4 Max", 983_000, 128_000, true, ["text", "image", "video"]],
-  ["qwen3.8-max", "Qwen3.8 Max", 983_000, 128_000, false, ["text", "image", "video"]],
-  ["qwen38-flash", "Qwen3.8 Flash", 983_000, 128_000, true, ["text", "image", "video"]],
-  ["glm-53", "GLM-5.3", 1_000_000, 128_000, true, ["text"]],
-  ["glm-53-flash", "GLM-5.3 Flash", 1_000_000, 128_000, true, ["text", "image", "video"]],
-  ["glm-5", "GLM-5", 1_000_000, 128_000, false, ["text"]],
+  ["deepseek-v41-flash", "DeepSeek-V4.1 Flash", 1_000_000, 32_768, true, ["text", "image"]],
+  ["deepseek-v4-pro", "DeepSeek-V4 Pro", 1_000_000, 32_768, true, ["text"]],
+  ["kimi-k31", "Kimi K3.1", 128_000, 32_768, true, ["text", "image", "video"]],
+  ["kimi-k3", "Kimi K3", 128_000, 32_768, false, ["text", "image", "video"]],
+  ["qwen4-max", "Qwen4 Max", 983_000, 32_768, true, ["text", "image", "video"]],
+  ["qwen3.8-max", "Qwen3.8 Max", 983_000, 32_768, false, ["text", "image", "video"]],
+  ["qwen38-flash", "Qwen3.8 Flash", 983_000, 32_768, true, ["text", "image", "video"]],
+  ["glm-53", "GLM-5.3", 1_000_000, 32_768, true, ["text"]],
+  ["glm-53-flash", "GLM-5.3 Flash", 1_000_000, 32_768, true, ["text", "image", "video"]],
+  ["glm-5", "GLM-5", 1_000_000, 32_768, false, ["text"]],
   ["doubao-seed-2-0-pro", "Doubao Seed 2.0 Pro", 200_000, 32_000, false, ["text"]],
   ["qwen3.5-397b-a17b", "Qwen3.5 397B A17B", 200_000, 32_000, false, ["text"]],
   ["qwen3.5-35b-a3b", "Qwen3.5 35B A3B", 200_000, 32_000, false, ["text"]],

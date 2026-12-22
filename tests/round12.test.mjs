@@ -317,10 +317,17 @@ test("R12-28 CLI restore must not overwrite host auth when the backup write fail
   }), "utf8")
   writeFileSync(join(cache, "_backups"), "not a directory", "utf8")
   const cli = fileURLToPath(new URL("../scripts/cli.mjs", import.meta.url))
-  const p = spawnSync(process.execPath, [cli, "restore"], {
+  // P0-4：真正写回必须显式 --uid（裸 restore 只列候选、绝不写宿主 auth）。
+  const p = spawnSync(process.execPath, [cli, "restore", "--uid", "12345"], {
     env: { ...process.env, USERPROFILE: cliHome, HOME: cliHome, MAGPIE_HOME: magpieHome },
     encoding: "utf8",
   })
+  const dry = spawnSync(process.execPath, [cli, "restore"], {
+    env: { ...process.env, USERPROFILE: cliHome, HOME: cliHome, MAGPIE_HOME: magpieHome },
+    encoding: "utf8",
+  })
+  assert.equal(readFileSync(authFile, "utf8"), original, "裸 restore 不得写宿主 auth")
+  assert.doesNotMatch(dry.stdout, /已写入/, "裸 restore 仅列候选/报无副本，绝不写回")
   const after = readFileSync(authFile, "utf8")
   const changed = after !== original
   const backupDir = join(cache, "_backups")

@@ -9,7 +9,7 @@
 //
 // restore/import 之后让 magpie 重载插件（magpie plugin off/on 或重启）以重读凭据。
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync, unlinkSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { listAuthBackups } from "../src/auth-store.mjs"
@@ -120,7 +120,12 @@ function backupAuthFile() {
   try {
     mkdirSync(BACKUP_DIR, { recursive: true })
     const bak = join(BACKUP_DIR, `plugin-auth.json.bak-dumate-${Date.now()}`)
-    writeFileSync(bak, original, "utf8")
+    // P0-4：备份含全部 provider 凭据，必须 0600 并核验实际 mode（Windows 上 mode 0600 可能无效）。
+    writeFileSync(bak, original, "utf8", { mode: 0o600 })
+    try {
+      const mode = statSync(bak).mode & 0o777
+      if (mode & 0o077) console.warn(`⚠ 备份文件权限为 ${mode.toString(8)}（含组/其它可读），请检查目录 ACL`)
+    } catch {}
     console.log(`已备份宿主 auth 文件：${bak}`)
     return true
   } catch (e) {
@@ -132,14 +137,46 @@ function backupAuthFile() {
   }
 }
 
+/** 跨进程文件锁：包裹「读宿主 auth → 合并 → 写回」，防止宿主并发写造成 lost update（P0-4）。 */
+function withAuthLock(fn) {
+  const lock = `${AUTH_FILE}.dumate.lock`
+  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  let fd = -1
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      fd = openSync(lock, "wx")
+      break
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 30_000) unlinkSync(lock)
+      } catch {}
+      sleep(50)
+    }
+  }
+  if (fd < 0) throw new Error("宿主 auth 锁被占用超过 2s，已中止以防并发覆盖")
+  try {
+    writeFileSync(fd, String(process.pid))
+  } finally {
+    closeSync(fd)
+  }
+  try {
+    return fn()
+  } finally {
+    try { unlinkSync(lock) } catch {}
+  }
+}
+
 function entryOf({ cookieHeader, uid, bceAccountId = "", displayName = "", profileId = "", source = "", csrftoken = "", expires = 0 }) {
+  const exp = Number(expires)
   return {
     // 宿主 save() 落库为 type:"oauth"；续期调度 renewAt() 硬性要求 stored.type==="oauth"。
     // 写 "success"（callback 专用形状）会让宿主永不调度 auth.refresh，账号 TTL 一过静默死亡。
     type: "oauth",
     access: `cookie:${cookieHeader}`,
     refresh: "",
-    expires: expires || Date.now() + 7 * 24 * 60 * 60_000,
+    // P0-4：过期备份绝不靠 `expires || now+7d` 伪装成有效登录；0 交宿主按登录态处理。
+    expires: Number.isFinite(exp) && exp > Date.now() ? exp : 0,
     accountId: displayName || "",
     uid,
     metadata: {
@@ -207,29 +244,48 @@ function cmdRestore() {
     return
   }
   const targetUid = spaceVal || eqVal
-  const chosen = targetUid ? backups.filter((b) => b.uid === targetUid) : backups
+  const all = process.argv.includes("--all")
+  const force = process.argv.includes("--force")
+  // P0-4：裸 restore 仅在「唯一一份备份」时可无歧义恢复；多账号必须显式 --uid <uid> 或 --all。
+  if (!targetUid && !all && backups.length !== 1) {
+    console.log("凭据副本候选（写回请显式指定 --uid <uid> 或 --all）：")
+    for (const b of backups) {
+      const stale = b.expires && Number(b.expires) <= Date.now()
+      console.log(`  · uid=${b.uid || "(空)"} source=${b.source || "-"} savedAt=${b.savedAt || "-"}${stale ? " [已过期]" : ""}`)
+    }
+    if (backups.length > 1) process.exitCode = 1
+    return
+  }
+  const fresh = (b) => force || !b.expires || Number(b.expires) > Date.now()
+  const chosen = (targetUid ? backups.filter((b) => b.uid === targetUid) : backups).filter(fresh)
   if (!chosen.length) {
     console.log(`没有 uid=${targetUid} 的凭据副本。`)
     process.exitCode = 1
     return
   }
-  const host = hostAuthOrAbort()
-  if (!host) return
-  if (!backupAuthFile()) return
-  let restored = 0
-  for (const b of chosen) {
-    const key = keyForEntry(host, b.uid, b.cookieHeader)
-    host[key] = entryOf(b)
-    restored += 1
-    console.log(`已写入 ${key}（uid=${b.uid}）`)
-  }
-  if (writeJson(AUTH_FILE, host)) {
-    console.log(`\n✓ 已恢复 ${restored} 个账号到 ${AUTH_FILE}`)
-    console.log("下一步：让 magpie 重载插件使宿主重读凭据 ——")
-    console.log("  magpie plugin off <spec> && magpie plugin on <spec>，然后 magpie provider on dumate")
-    console.log("（或重启 magpie；重启前请备份 plugin-auth.json）")
-  } else {
-    console.log("✗ 写入失败（文件被占用？）请重试。")
+  try {
+    withAuthLock(() => {
+      const host = hostAuthOrAbort()
+      if (!host) return
+      if (!backupAuthFile()) return
+      let restored = 0
+      for (const b of chosen) {
+        const key = keyForEntry(host, b.uid, b.cookieHeader)
+        host[key] = entryOf(b)
+        restored += 1
+        console.log(`已写入 ${key}（uid=${b.uid}）`)
+      }
+      if (writeJson(AUTH_FILE, host)) {
+        console.log(`\n✓ 已恢复 ${restored} 个账号到 ${AUTH_FILE}`)
+        console.log("下一步：让 magpie 重载插件使宿主重读凭据 ——")
+        console.log("  magpie plugin off <spec> && magpie plugin on <spec>，然后 magpie provider on dumate")
+      } else {
+        console.log("✗ 写入失败（文件被占用？）请重试。")
+        process.exitCode = 1
+      }
+    })
+  } catch (e) {
+    console.log(`✗ ${e?.message ?? e}`)
     process.exitCode = 1
   }
 }

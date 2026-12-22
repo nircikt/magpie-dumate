@@ -6,9 +6,9 @@
 
 import { createHash, createHmac, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { USER_DATA_DIR_NAME } from "./context.mjs"
@@ -18,6 +18,8 @@ export const ADDON_PATH = fileURLToPath(new URL("../vendor/device_info.node", im
 export const DEVICE_ID_RE = /^1\|windows\.[0-9a-f]{64}$/
 
 const ADDON_TIMEOUT_MS = 5_000
+const DEVICE_CLAIM_WAIT_MS = 20
+const DEVICE_CLAIM_ATTEMPTS = 25
 
 export function persistedDeviceFile() {
   return join(homedir(), ".cache", "magpie", "dumate-device.json")
@@ -126,6 +128,37 @@ export function readPersistedDeviceId(file = persistedDeviceFile()) {
   }
 }
 
+/** 用 O_EXCL 原子占位，赢家写入；输家只能等待/重读，绝不再生成自己的随机 ID 覆盖。 */
+function claimPersistedDeviceId(id, file) {
+  let fd
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    fd = openSync(file, "wx", 0o600)
+  } catch {
+    return false
+  }
+  try {
+    writeSync(fd, JSON.stringify({ id, at: new Date().toISOString() }, null, 2), 0, "utf8")
+    return true
+  } catch {
+    return false
+  } finally {
+    try { closeSync(fd) } catch {}
+  }
+}
+
+/** 占位失败（文件已存在/正在写）时轮询到合法 ID；不合法则不覆盖，交回调用方走稳定兜底。 */
+async function waitForPersistedDeviceId(file) {
+  for (let i = 0; i < DEVICE_CLAIM_ATTEMPTS; i++) {
+    const id = readPersistedDeviceId(file)
+    if (id) return id
+    if (i + 1 < DEVICE_CLAIM_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, DEVICE_CLAIM_WAIT_MS))
+    }
+  }
+  return ""
+}
+
 export function persistDeviceId(id, file = persistedDeviceFile()) {
   return writeJson(file, { id, at: new Date().toISOString() })
 }
@@ -185,12 +218,16 @@ export async function getVirtualDeviceId(uid, opts = {}) {
   if (!opts.persistFile) {
     const legacy = readPersistedDeviceId(legacyPerAccountDeviceFile(uid))
     if (legacy) {
-      persistDeviceId(legacy, file)
-      return mk(legacy)
+      claimPersistedDeviceId(legacy, file)
+      const migrated = await waitForPersistedDeviceId(file)
+      return mk(migrated || legacy)
     }
   }
   const id = deriveDeviceIdFromGuid(opts.guid !== undefined ? opts.guid : randomUUID())
-  if (persistDeviceId(id, file)) return mk(id)
+  if (claimPersistedDeviceId(id, file)) return mk(id)
+  // 另一个进程抢到了占位：等它写完并复用同一个 ID，绝不覆盖。
+  const shared = await waitForPersistedDeviceId(file)
+  if (shared) return mk(shared)
   // 落盘失败（缓存目录不可写/被占用/父路径是文件）时 writeJson 只静默返回 false。
   // 若照旧返回随机 guid 派生的 id，每个新进程都会换一个新设备 ID ——「每账号稳定虚拟设备」
   // 失效，上游看到指纹频繁跳变。退回机器级稳定种子派生：跨进程可复现，仍是虚拟号段。

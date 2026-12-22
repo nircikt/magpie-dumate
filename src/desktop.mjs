@@ -4,13 +4,13 @@
 // 受控浏览器：开一次性 Chromium profile 走登录页，轮询直到会话 cookie 齐备，
 // 收割全部 cookie；窗口在 onCapture 确认导入成功后才关闭（失败保留可重试）。
 
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { USER_DATA_DIR_NAME } from "./context.mjs"
-import { buildCookieHeader, decryptDesktopCookies, hasRequiredCookies } from "./cookie.mjs"
-import { findBrowser, cdpBanner, _internal as browserInternal } from "./browser-login.mjs"
+import { buildCookieHeader, decryptDesktopCookies } from "./cookie.mjs"
+import { findBrowser, cdpBanner, requiredSessionCookies, _internal as browserInternal } from "./browser-login.mjs"
 
 export function desktopUserDataDir() {
   if (process.env.DUMATE_USER_DATA_DIR) return process.env.DUMATE_USER_DATA_DIR
@@ -39,6 +39,36 @@ export function matchProfile(profiles, { uid = "", profileId = "" } = {}) {
       return true
     }) ?? null
   )
+}
+
+/** 端口 0 让 Chromium 自己挑空闲端口；显式绑回环，避免监听 0.0.0.0。 */
+export function browserDebugArgs(url, profile, port = 0) {
+  return [
+    `--remote-debugging-port=${port}`,
+    "--remote-debugging-address=127.0.0.1",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--no-service-autorun",
+    "--disable-features=msEdgeSyncPromoInFirstRun,msMarketingConsent",
+    url,
+  ]
+}
+
+/** 从一次性 profile 的 DevToolsActivePort 读真实端口；短轮询即可，不延长窗口存活。 */
+export async function readDevToolsPort(profile, { attempts = 5, intervalMs = 50, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const file = join(profile, "DevToolsActivePort")
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const first = readFileSync(file, "utf8").split(/\r?\n/)[0]?.trim() ?? ""
+      if (/^\d+$/.test(first)) return Number(first)
+    } catch {}
+    if (i + 1 < attempts) await sleep(intervalMs)
+  }
+  return 0
 }
 
 /**
@@ -113,27 +143,16 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
   // 子进程还活着吗（spawn 失败或已退出都算死）。窗口被关掉后立刻失败，别死等满超时。
   const alive = () => !spawnError && (child == null || (child.exitCode === null && child.signalCode === null))
   try {
-    const port = await browserInternal.freePort()
-    child = spawn(found.path, [
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${profile}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--disable-background-networking",
-      "--disable-sync",
-      "--no-service-autorun",
-      "--disable-features=msEdgeSyncPromoInFirstRun,msMarketingConsent",
-      url,
-    ], { stdio: "ignore", windowsHide: false })
+    child = spawn(found.path, browserDebugArgs(url, profile, 0), { stdio: "ignore", windowsHide: false })
     child.on("error", (e) => { spawnError = e })
     let pageWs = ""
+    const discoveredPort = await readDevToolsPort(profile) || 0
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
       if (spawnError) throw new Error(`受控浏览器启动失败：${spawnError?.message ?? spawnError}`)
       if (!alive()) throw new Error("浏览器窗口已关闭，登录中止")
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })
+        const res = await fetch(`http://127.0.0.1:${discoveredPort}/json/list`, { signal: AbortSignal.timeout(500) })
         if (res.ok) {
           const pages = await res.json()
           pageWs = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
@@ -160,7 +179,8 @@ export async function browserCookieLogin({ url, timeoutMs = 5 * 60_000, signal, 
     const poll = async () => {
       const raw = await browserInternal.cdpCookies(pageWs).catch(() => [])
       const mapped = mapCookies(raw)
-      if (!hasRequiredCookies(mapped)) return null
+      // selectCookies 现在是真实登录门槛：没有会话 cookie 就不向宿主交付。
+      if (!requiredSessionCookies(mapped).header) return null
       return { header: buildCookieHeader(mapped, "console.bce.baidu.com"), cookies: mapped }
     }
     const banner = async (text, tone) => {

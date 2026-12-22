@@ -1,10 +1,16 @@
 // src/models.mjs —— DuMate 模型目录（live /models 为主，静态快照兜底）
-// 三态降级：整接口失败 → 静态快照；单条缺字段 → 不列；登录失效 → 抛 signIn:"expired"。
+// 三态降级：整接口失败 → 静态快照；单条非文本 → 不列；登录失效 → 抛 signIn:"expired"。
 
 import { GATEWAY_BASE, SDK, GATEWAY_UA } from "./context.mjs"
 import { staticModels } from "./context.mjs"
 
 const MODELS_URL = `${GATEWAY_BASE}/models`
+const DEFAULT_TIMEOUT_MS = 15_000
+const DEFAULT_CONTEXT_LIMIT = 32_768
+const TOOLCALL_ID_PREFIXES = [
+  "deepseek-v4", "kimi-k3", "qwen4-", "qwen3.8-", "qwen38-",
+  "glm-53", "glm-5", "doubao-seed-2-0-pro", "ernie-4.5-turbo-vl-32k",
+]
 
 const EXCLUDED_INTERNAL_IDS = new Set([
   "llm-mock", "model-aiassist", "model-artifact-validate", "model-coding-routing",
@@ -26,6 +32,51 @@ function strictPositiveInt(value) {
   if (typeof value === "string" && !value.trim()) return NaN
   const n = Number(value)
   return positive(n) ? n : NaN
+}
+
+function firstPositive(...values) {
+  for (const value of values) {
+    const n = strictPositiveInt(value)
+    if (positive(n)) return n
+  }
+  return NaN
+}
+
+function hasToolcall(id, row) {
+  const known = TOOLCALL_ID_PREFIXES.some((prefix) => id.startsWith(prefix))
+  if (!known) return false
+  const declared = row?.toolcall ?? row?.capabilities?.toolcall ?? row?.tools
+  return declared !== false && declared !== 0 && declared !== "false"
+}
+
+function cancelBody(res) {
+  try {
+    const body = res?.body
+    if (!body) return
+    if (typeof body.cancel === "function") {
+      const p = body.cancel()
+      if (p && typeof p.catch === "function") p.catch(() => {})
+      return
+    }
+    const reader = body.getReader?.()
+    if (typeof reader?.cancel === "function") {
+      const p = reader.cancel()
+      if (p && typeof p.catch === "function") p.catch(() => {})
+    }
+  } catch {}
+}
+
+function withDeadline(promise, ms, onTimeout) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { onTimeout?.() } catch {}
+      reject(Object.assign(new Error(`模型目录请求超时（>${ms}ms）`), {
+        status: 504, code: "upstream_timeout", signIn: "kept", network: true,
+      }))
+    }, ms)
+  })
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer))
 }
 
 /** 用赋值语义写键会把 "__proto__" 交给 Object.prototype 的 setter：模型从目录里消失，
@@ -50,7 +101,7 @@ const modalityList = (list) =>
     ? [...new Set(list.filter((x) => ["text", "image", "audio", "video", "pdf"].includes(x)))]
     : []
 
-function entryOf(id, { name, context, output, input, outputMods, reasoning, toolcall }) {
+function entryOf(id, { name, context, output, limitSource, input, outputMods, reasoning, toolcall }) {
   const attachment = input.some((m) => m !== "text")
   const bools = (mods) => ({
     text: mods.includes("text"),
@@ -64,15 +115,15 @@ function entryOf(id, { name, context, output, input, outputMods, reasoning, tool
     name: name || id,
     api: { id, url: GATEWAY_BASE, npm: SDK },
     status: "active",
-    limit: { context, output },
-    toolcall: toolcall !== false,
+    limit: { context, output, source: limitSource },
+    toolcall: !!toolcall,
     reasoning: !!reasoning,
     attachment,
     modalities: { input, output: outputMods.length ? outputMods : ["text"] },
     capabilities: {
       temperature: true,
       reasoning: !!reasoning,
-      toolcall: toolcall !== false,
+      toolcall: !!toolcall,
       attachment,
       input: { text: true, ...bools(input) },
       output: bools(outputMods.length ? outputMods : ["text"]),
@@ -80,13 +131,25 @@ function entryOf(id, { name, context, output, input, outputMods, reasoning, tool
   }
 }
 
-/** live 条目 → magpie 条目；缺字段返回 null（不列）。 */
+/** live 条目 → magpie 条目；只有非文本模态/内部模型才不列，limit 缺失走兜底。 */
 export function liveEntryOf(row) {
   const id = String(row?.id ?? "")
   if (!id || isInternal(id)) return null
-  const context = strictPositiveInt(row?.limit?.input)
-  const output = strictPositiveInt(row?.limit?.output)
-  if (!positive(context) || !positive(output)) return null
+  // P2-8 只对「缺失」的 limit 兜底；显式给了非法 limit（true/["128000"]/0/负数）仍拒绝整条，
+  // 不能把坏数据洗成看似正常的默认窗口（R9-17 回归）。
+  const explicitLimits = [
+    row?.limit?.input, row?.limit?.context, row?.context,
+    row?.limit?.output, row?.limit?.max_output, row?.limit?.max_tokens,
+  ]
+  if (explicitLimits.some((v) => v !== null && v !== undefined && !positive(strictPositiveInt(v)))) return null
+  const contextRaw = firstPositive(row?.limit?.input, row?.limit?.context, row?.context)
+  const outputRaw = firstPositive(row?.limit?.output, row?.limit?.max_output, row?.limit?.max_tokens)
+  const context = positive(contextRaw) ? contextRaw : DEFAULT_CONTEXT_LIMIT
+  const output = positive(outputRaw) ? outputRaw : context
+  const limitSource = {
+    context: positive(contextRaw) ? "live" : "default",
+    output: positive(outputRaw) ? "live" : positive(contextRaw) ? "context" : "default",
+  }
   const input = modalityList(row?.modalities?.input)
   if (!input.includes("text")) return null
   const outputMods = modalityList(row?.modalities?.output)
@@ -94,18 +157,21 @@ export function liveEntryOf(row) {
     name: row?.name,
     context,
     output,
+    limitSource,
     input,
     outputMods,
     reasoning: id === "deepseek-v41-flash" || typeof row?.thinking?.mode === "string" && row.thinking.mode !== "" && row.thinking.mode !== "never",
-    toolcall: true,
+    toolcall: hasToolcall(id, row),
   })
 }
 
 /** 拉取 live 模型目录。失败返回 null（调用方回退快照）；登录失效抛 signIn:"expired"。 */
-export async function loadModels({ bearer, deviceId, accountId, fetchImpl = fetch }) {
+export async function loadModels({ bearer, deviceId, accountId, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const ctl = new AbortController()
+  let fetchPromise
   let res
   try {
-    res = await fetchImpl(MODELS_URL, {
+    fetchPromise = Promise.resolve(fetchImpl(MODELS_URL, {
       headers: {
         "Authorization": `Bearer ${bearer}`,
         "X-Dumate-Api-Protocol": "openai",
@@ -114,21 +180,36 @@ export async function loadModels({ bearer, deviceId, accountId, fetchImpl = fetc
         "User-Agent": GATEWAY_UA,
         "Accept": "application/json",
       },
-      signal: AbortSignal.timeout(15_000),
+      // AbortSignal 只是辅助；宿主可能吞 signal，所以另有下面的独立 Promise.race 定时器。
+      signal: ctl.signal,
+    }))
+    res = await withDeadline(fetchPromise, timeoutMs, () => {
+      ctl.abort()
+      // 迟到的响应也必须取消，否则宿主永远不释放 socket。
+      fetchPromise.then((late) => cancelBody(late), () => {})
     })
-  } catch {
+  } catch (e) {
+    cancelBody(res)
+    if (e?.status === 504) throw e
     return null
   }
   if (res.status === 401) {
+    cancelBody(res)
     throw Object.assign(new Error("模型目录 401：登录已失效"), { status: 401, signIn: "expired" })
   }
-  if (!res.ok) return null
-  let body
-  try {
-    body = await res.json()
-  } catch {
+  if (!res.ok) {
+    cancelBody(res)
     return null
   }
+  let body
+  try {
+    body = await withDeadline(Promise.resolve(res.json()), timeoutMs, () => cancelBody(res))
+  } catch (e) {
+    cancelBody(res)
+    if (e?.status === 504) throw e
+    return null
+  }
+  cancelBody(res)
   const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : []
   if (!rows.length) return null
   const out = {}

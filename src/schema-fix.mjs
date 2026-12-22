@@ -200,6 +200,39 @@ function normalizeToolName(raw) {
   return name
 }
 
+/** 稳定 hash 后缀（FNV-1a 32bit），用于规范化碰撞时保住两个不同工具。 */
+function hashSuffix(raw) {
+  let h = 0x811c9dc5
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return `_h${h.toString(16).padStart(8, "0")}`
+}
+
+/** 在已占用名字集合里为规范化后的工具名分配唯一名。
+ *  P0-1：ASCII 非法字符压成 `_` 会让 `a.b` 与 `a_b` 撞名；旧口径直接丢弃后者，
+ *  而 tool_choice 按 norm 后名字查存活时会命中前者 → 强制调用错工具。
+ *  这里保留首个原名，碰撞者加稳定 hash 后缀，两个工具都保住，并返回「原始名/规范化名→最终名」映射供 tool_choice 同步。 */
+function assignUniqueToolName(raw, used, alias) {
+  const base = normalizeToolName(raw)
+  let final = base
+  if (used.has(final)) {
+    const suffix = hashSuffix(raw)
+    const head = base.slice(0, Math.max(1, 64 - suffix.length))
+    final = `${head}${suffix}`
+    let n = 2
+    while (used.has(final)) {
+      const s = `${hashSuffix(`${raw}#${n}`)}`
+      final = `${head.slice(0, Math.max(1, 64 - s.length))}${s}`
+      n += 1
+    }
+  }
+  used.add(final)
+  if (!alias.has(base)) alias.set(base, final)
+  return { base, final }
+}
+
 /** 修单个 tool。返回 null 表示这个 tool 无法修（没有名字），应丢弃。 */
 export function fixTool(tool) {
   if (!tool || typeof tool !== "object" || Array.isArray(tool)) return null
@@ -295,6 +328,9 @@ export function fixChatBody(bodyText) {
 
   let changed = false
   const dropped = []
+  const toolNames = new Set()      // 最终保留的工具名
+  const rawToFinal = new Map()     // 原始工具名 → 最终保留名
+  const normToFinal = new Map()    // 规范化名 → 首个最终保留名
 
   // ① tools：空数组/非数组一律删掉（空数组也会 400）
   if (body.tools !== undefined) {
@@ -303,13 +339,19 @@ export function fixChatBody(bodyText) {
       changed = true
     } else {
       const fixedTools = []
-      const seenNames = new Set()
       for (const t of body.tools) {
+        const rawName = String(t?.function?.name ?? t?.name ?? "")
         const f = fixTool(t)
         if (!f) { dropped.push(t?.function?.name ?? t?.name ?? t?.type ?? "<unnamed>"); continue }
-        // 重名工具会让网关 400：保留首个，丢弃后续重名。
-        if (seenNames.has(f.function.name)) { dropped.push(f.function.name); continue }
-        seenNames.add(f.function.name)
+        // 完全相同的原始工具名才是真重复（网关会 400），直接丢弃后续重名。
+        if (rawName && rawToFinal.has(rawName)) { dropped.push(f.function.name); continue }
+        // 规范化碰撞（含 ASCII 非法字符）通过稳定后缀消除，不再丢弃第二个工具。
+        const assigned = assignUniqueToolName(rawName, toolNames, normToFinal)
+        if (assigned.final !== f.function.name) {
+          f.function.name = assigned.final
+          changed = true
+        }
+        if (rawName) rawToFinal.set(rawName, assigned.final)
         fixedTools.push(f)
       }
       if (!fixedTools.length) {
@@ -351,14 +393,17 @@ export function fixChatBody(bodyText) {
         const n = flat ? tc.name : tc?.function?.name
         if (typeof n === "string") {
           const norm = normalizeToolName(n)
-          const kept = body.tools.some((t) => t?.function?.name === norm)
+          // 先按原始名精确映射，再按规范化名映射，最后按已分配名本身命中：
+          // 三者同口径，确保 tool_choice 永远指向真实保留下来的那个工具。
+          const final = rawToFinal.get(n) ?? normToFinal.get(norm) ?? (toolNames.has(norm) ? norm : "")
+          const kept = !!final && body.tools.some((t) => t?.function?.name === final)
           if (!kept) {
             delete body.tool_choice
             changed = true
-          } else if (norm !== n) {
+          } else if (final !== n) {
             body.tool_choice = flat
-              ? { ...tc, name: norm }
-              : { ...tc, function: { ...tc.function, name: norm } }
+              ? { ...tc, name: final }
+              : { ...tc, function: { ...tc.function, name: final } }
             changed = true
           }
         }

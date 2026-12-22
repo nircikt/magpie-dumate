@@ -18,6 +18,7 @@
 //     宿主重启/回写丢失凭据后可 `magpie-plugin dumate restore` 一键恢复。
 //   · credsOf 三级回退（access 的 cookie: 前缀 → metadata.cookieHeader → cookies 重组）。
 
+import { createHash } from "node:crypto"
 import {
   PROVIDER,
   PROVIDER_NAME,
@@ -30,7 +31,7 @@ import {
   DESKTOP_SESSION_TTL_MS,
   BROWSER_SESSION_TTL_MS,
 } from "./src/context.mjs"
-import { buildCookieHeader, extractCsrfToken, hasRequiredCookies, parseCookieHeader, pickEssentialCookies } from "./src/cookie.mjs"
+import { buildCookieHeader, cookieFingerprint, extractCsrfToken, hasRequiredCookies, parseCookieHeader, pickEssentialCookies } from "./src/cookie.mjs"
 import {
   desktopUserDataDir,
   hasDesktopLogin,
@@ -43,7 +44,7 @@ import { createConsoleApi, fetchUserInfo } from "./src/console-api.mjs"
 import { createTokenManager } from "./src/token.mjs"
 import { loadModels, snapshotModels, filterMainModels } from "./src/models.mjs"
 import { createChatFetch } from "./src/chat.mjs"
-import { credsOf, metadataOf } from "./src/credential.mjs"
+import { credsOf as credsOfRaw, metadataOf } from "./src/credential.mjs"
 import { saveAuthBackup } from "./src/auth-store.mjs"
 import { createUsage } from "./src/usage.mjs"
 import { createCheckin } from "./src/checkin.mjs"
@@ -122,7 +123,33 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
     }
   }
 
-  const tokenManager = createTokenManager({ deviceId, deviceIdFor, fetchImpl: injectedFetch })
+  // P0-7：2xx Set-Cookie 轮换表（旧 Cookie 指纹 → 新 header/csrf）。
+  // 宿主 auth 记录可能跨进程滞后，同进程内所有请求先查此表，并同步自持备份。
+  const rotatedHeaders = new Map()
+  const credsOf = (auth) => {
+    const c = credsOfRaw(auth)
+    const rot = rotatedHeaders.get(cookieFingerprint(c?.cookieHeader))
+    if (rot && rot.cookieHeader) {
+      return { ...c, cookieHeader: rot.cookieHeader, csrftoken: rot.csrftoken || c.csrftoken }
+    }
+    return c
+  }
+  const onCookieRotate = (creds, { cookieHeader: before, nextHeader, csrftoken }) => {
+    if (!nextHeader || nextHeader === before) return
+    rotatedHeaders.set(cookieFingerprint(before), { cookieHeader: nextHeader, csrftoken, at: Date.now() })
+    const uid = String(creds?.uid || creds?.bceAccountId || "")
+    const ok = saveAuthBackup({
+      uid,
+      cookieHeader: nextHeader,
+      csrftoken,
+      bceAccountId: uid,
+      source: metadataOf(creds?.auth)?.source || "",
+      expires: Date.now() + BROWSER_SESSION_TTL_MS,
+    })
+    if (!ok) console.warn("[dumate] Cookie 轮换后自持备份写入失败")
+  }
+
+  const tokenManager = createTokenManager({ deviceId, deviceIdFor, fetchImpl: injectedFetch, onCookieRotate })
 
   const consoleApiFor = (creds) =>
     createConsoleApi({
@@ -131,6 +158,7 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
       deviceId,
       deviceIdFor: () => deviceIdFor(creds),
       fetchImpl: injectedFetch,
+      onCookieRotate: (rot) => onCookieRotate(creds, rot),
     })
 
   const deps = { consoleApiFor, credsOf, deviceId, deviceIdFor, option, tokenManager, fetchImpl: injectedFetch }
@@ -159,7 +187,7 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
     const name = String(info.result?.displayName ?? displayName ?? "")
     const success = successOf({
       cookieHeader,
-      cookies,
+      cookies: pickEssentialCookies(parseCookieHeader(cookieHeader)), // P1-3：必须写轮换后的 cookies
       uid,
       displayName: name,
       profileId,
@@ -168,7 +196,7 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
     })
     // 凭据自持备份（修复「登录了读取不到登录状态」；失败不阻塞登录）
     try {
-      saveAuthBackup({
+      const ok = saveAuthBackup({
         uid,
         cookieHeader,
         csrftoken: success.metadata.csrftoken,
@@ -178,7 +206,10 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
         profileId,
         expires: success.expires,
       })
+      success.metadata.backupOk = ok === true
+      if (ok !== true) console.warn("[dumate] 凭据备份写入失败（不影响登录）")
     } catch (e) {
+      success.metadata.backupOk = false
       console.warn("[dumate] 凭据备份写入失败（不影响登录）:", e?.message ?? e)
     }
     return success
@@ -188,7 +219,8 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
   // 宿主凭据丢失后 restore 会写回已失效的旧 Cookie，自愈流程反而修不好。
   function syncBackup(fields) {
     try {
-      saveAuthBackup(fields)
+      const ok = saveAuthBackup(fields)
+      if (ok !== true) console.warn("[dumate] 凭据备份同步失败（不影响续期）: writeJson 返回 false")
     } catch (e) {
       console.warn("[dumate] 凭据备份同步失败（不影响续期）:", e?.message ?? e)
     }
@@ -204,7 +236,11 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
         npm: "@ai-sdk/openai-compatible",
         api: GATEWAY_BASE,
         ...was,
-        models: { ...snapshotModels(), ...(was.models ?? {}) },
+        // P2-11：宿主缓存里的 models 可能是字符串/数组，非纯对象绝不展开成垃圾键。
+        models: {
+          ...snapshotModels(),
+          ...(was.models && typeof was.models === "object" && !Array.isArray(was.models) ? was.models : {}),
+        },
       }
     },
 
@@ -244,6 +280,12 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
           label: "请求体无损去重",
           description: "（默认开）对聊天请求做无损瘦身：只折叠逐字节相同的重复消息（相邻重复、重复 system、整段历史重复粘贴），删的是纯重复、不丢任何信息。DuMate 按 token 计费，重复部分不再重复扣费。",
           default: true,
+        },
+        {
+          key: "allow_remote_images",
+          label: "允许远程图片",
+          description: "（默认关）仅允许 https 公网图片经本机下载内联；关闭时远程图片不被下载，防止消息内 URL 触发本机 SSRF。",
+          default: false,
         },
       ],
 
@@ -380,6 +422,8 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
           const profiles = readDesktopProfiles()
           const match = matchProfile(profiles, { uid, profileId })
           if (!match) return undefined
+          // P1-2：桌面续期前必须确认会话 cookie 仍在，否则把无 session 的 header 续期 12h。
+          if (!hasRequiredCookies(match.cookies)) return undefined
           const header = buildCookieHeader(match.cookies, CONSOLE_HOST)
           const raw = String(auth?.access ?? "")
           const old = raw.startsWith("cookie:") ? raw.slice("cookie:".length) : ""
@@ -459,6 +503,11 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
         const csrf = String(info?.csrftoken ?? "") || creds.csrftoken
         const fresh = { expires: Date.now() + BROWSER_SESSION_TTL_MS }
         const metaNext = { ...meta }
+        // P1-4：老账号旧 uid 为空时，续期拿到真实 uid 必须写回身份字段。
+        if (!oldUid && nextUid) {
+          fresh.uid = nextUid
+          metaNext.bceAccountId = nextUid
+        }
         if (header !== creds.cookieHeader) {
           fresh.access = `cookie:${header}`
           metaNext.cookieHeader = header
@@ -486,7 +535,19 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
 
       // ④ 请求接管
       async loader(getAuth) {
-        const auth = await getAuth()
+        // P1-1：宿主 IPC/窗口重载瞬态抛错必须转成干净响应，不能让 loader reject 杀掉插件。
+        let auth
+        try {
+          auth = await getAuth()
+        } catch (e) {
+          return {
+            baseURL: GATEWAY_BASE,
+            apiKey: "dumate",
+            headers: {},
+            fetch: async () =>
+              errorResponse(`DuMate 读取登录态失败（宿主 IPC 瞬态）：${e?.message ?? e}`, 503, CODES.internalError, { signIn: "kept" }),
+          }
+        }
         const creds = credsOf(auth)
         // 未登录/凭据丢失必须显式接管回 401：返回 {} = 不接管，宿主会拿占位 apiKey
         // 直连上游，用户看到上游裸鉴权错误体而不是「请重新登录」（契约 V4）。
@@ -530,6 +591,7 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
             // getter：loader 结果按账号缓存、选项变更不重跑 loader，传布尔会快照旧值，
             // 运行时切换「请求体无损去重」不生效。每请求现读。
             slimBody: () => optionRaw("body_dedupe") !== false,
+            allowRemoteImages: () => optionRaw("allow_remote_images") === true || process.env.MAGPIE_DUMATE_ALLOW_REMOTE_IMAGES === "1",
           }),
         }
       },
@@ -581,7 +643,15 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
     "chat.headers": async (input, output) => {
       const id = input?.model?.providerID ?? input?.provider?.info?.id
       if (id !== PROVIDER || !input?.sessionID) return
-      output.headers["x-dumate-session-id"] = String(input.sessionID).slice(0, 128)
+      // P2-6：按 UTF-8 字节截断，避免把 UTF-16 代理对劈成半字符导致 Headers 抛错；
+      // 超长 ID 用稳定 hash 后缀避免前 128 字节相同串会话。
+      const raw = String(input.sessionID)
+      const buf = Buffer.from(raw, "utf8")
+      output.headers["x-dumate-session-id"] = buf.length <= 128
+        ? raw
+        : (/^[\x00-\x7F]*$/.test(raw)
+            ? raw.slice(0, 128)
+            : `${buf.subarray(0, 96).toString("utf8").replace(/\uFFFD+$/, "")}-${createHash("sha256").update(raw).digest("hex").slice(0, 16)}`)
     },
   }
 }

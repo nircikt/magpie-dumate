@@ -136,7 +136,7 @@ test("S5 tuple 型 items 数组保留数组并逐项修", () => {
   assert.equal(s.items[1].type, "object")
 })
 
-test("S6 非法工具名规范化、重名去重", () => {
+test("S6 非法工具名规范化 + 规范化碰撞用 hash 后缀保两个工具", () => {
   const body = { messages: [], tools: [
     { type: "function", function: { name: "bad name!", parameters: { type: "object", properties: {} } } },
     { type: "function", function: { name: "bad_name_", parameters: { type: "object", properties: {} } } },
@@ -144,8 +144,17 @@ test("S6 非法工具名规范化、重名去重", () => {
   const out = fixChatBody(JSON.stringify(body))
   const b = parse(out.text)
   assert.equal(b.tools[0].function.name, "bad_name_")
-  assert.equal(b.tools.length, 1, "重名应去重")
-  assert.deepEqual(out.dropped, ["bad_name_"])
+  assert.equal(b.tools.length, 2, "规范化碰撞（bad name! 与 bad_name_ 都压成 bad_name_）不得丢工具")
+  assert.notEqual(b.tools[0].function.name, b.tools[1].function.name)
+  assert.deepEqual(out.dropped, [])
+  // 完全相同的原始工具名仍是真重名，去重逻辑不变。
+  const dup = { messages: [], tools: [
+    { type: "function", function: { name: "x_y", parameters: { type: "object", properties: {} } } },
+    { type: "function", function: { name: "x_y", parameters: { type: "object", properties: {} } } },
+  ] }
+  const dupOut = fixChatBody(JSON.stringify(dup))
+  assert.equal(parse(dupOut.text).tools.length, 1)
+  assert.deepEqual(dupOut.dropped, ["x_y"])
 })
 
 test("S7 扁平 tool 形状归一成嵌套，不被整体丢弃", () => {

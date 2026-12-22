@@ -67,19 +67,29 @@ test("D1 deriveWithAddon：addon 抛错走 ok:false 消息拒绝", async () => {
 
 // ── D2：登录失败路径必须等浏览器退出并删净一次性 profile ────────
 test("D2 browserCookieLogin 失败后不泄漏 dumate-login-* profile 目录", async () => {
-  const before = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("dumate-login-")))
-  await assert.rejects(
-    () => browserCookieLogin({
-      url: "https://login.bce.baidu.com/",
-      timeoutMs: 700,
-      browser: { name: "node", path: process.execPath }, // node 吃不下 Chromium flags，立即退出
-      onCapture: async () => ({ done: false, error: "x" }),
-    }),
-    /调试端口|登录/,
-  )
-  const after = readdirSync(tmpdir()).filter((n) => n.startsWith("dumate-login-"))
-  const leaked = after.filter((n) => !before.has(n))
-  assert.deepEqual(leaked, [], "失败路径必须清理一次性 profile（等子进程退出再删）")
+  // 隔离 TEMP/TMP：并行测试也会在共享 %TEMP% 建 dumate-login-*，必须只审本用例自己的临时根。
+  const savedTemp = process.env.TEMP
+  const savedTmp = process.env.TMP
+  const isolated = mkdtempSync(join(tmpdir(), "dumate-d2-isolated-"))
+  process.env.TEMP = isolated
+  process.env.TMP = isolated
+  try {
+    await assert.rejects(
+      () => browserCookieLogin({
+        url: "https://login.bce.baidu.com/",
+        timeoutMs: 700,
+        browser: { name: "node", path: process.execPath }, // node 吃不下 Chromium flags，立即退出
+        onCapture: async () => ({ done: false, error: "x" }),
+      }),
+      /调试端口|登录/,
+    )
+    const leaked = readdirSync(isolated).filter((n) => n.startsWith("dumate-login-"))
+    assert.deepEqual(leaked, [], "失败路径必须清理一次性 profile（等子进程退出再删）")
+  } finally {
+    if (savedTemp === undefined) delete process.env.TEMP; else process.env.TEMP = savedTemp
+    if (savedTmp === undefined) delete process.env.TMP; else process.env.TMP = savedTmp
+    try { rmSync(isolated, { recursive: true, force: true }) } catch {}
+  }
 })
 
 // ── B1：CDP 调用必须有超时/关闭落定 ────────────────────────────

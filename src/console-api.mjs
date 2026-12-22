@@ -3,14 +3,30 @@
 
 import {
   CONSOLE_BASE,
-  CLIENT_VERSION,
+  clientVersion,
   CHANNEL,
   DESKTOP_UA,
   EXPIRED_API_CODES,
 } from "./context.mjs"
 import { extractCsrfToken, parseCookieHeader, splitCookieHeader } from "./cookie.mjs"
 
-const TIMEOUT_MS = 15_000
+/** 取消未读响应体，防止早退/抛错路径泄漏 socket（P1-11）。 */
+export function cancelBody(res) {
+  try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+}
+
+export function setCookiesOf(res) {
+  if (!res?.headers) return []
+  if (typeof res.headers.getSetCookie === "function") return res.headers.getSetCookie() ?? []
+  const one = res.headers.get("set-cookie")
+  return one ? [one] : []
+}
+
+const CONSOLE_TIMEOUT_MS = (() => {
+  const v = Number(process.env.MAGPIE_DUMATE_CONSOLE_TIMEOUT_MS)
+  return Number.isFinite(v) && v > 0 ? v : 15_000
+})()
+const MAX_CONSOLE_BODY_BYTES = 2 * 1024 * 1024
 const EXPIRED_TEXT = /登录凭证已过期|请重新登录|not\s+logged\s+in/i
 // 只认真正的登录页特征（passport/登录表单/明确登录文案）；普通 HTML/WAF/维护页
 // 含 "login" 一词不足以判会话失效，避免瞬态拦截把整账号打死。
@@ -32,7 +48,7 @@ export function consoleHeaders({ cookieHeader, csrftoken, deviceId, channel = CH
     "X-Requested-With": "XMLHttpRequest",
     "Origin": base,
     "Referer": `${base}/`,
-    "dumate-version": CLIENT_VERSION,
+    "dumate-version": clientVersion(),
     "X-Dumate-Client-Type": "desktop",
     "X-Dumate-Device-Id": deviceId ?? "",
     "X-Dumate-Channel": channel,
@@ -66,7 +82,15 @@ function expiredFromBody(body, text) {
 }
 
 export async function readConsoleResponse(res, url = "") {
+  const { result } = await readConsoleResponseWithMeta(res, url)
+  return result
+}
+
+/** 与 readConsoleResponse 同源，但把 2xx 的 Set-Cookie 一并透出供调用方轮换 Cookie（P0-7）。 */
+export async function readConsoleResponseWithMeta(res, url = "") {
+  const setCookies = setCookiesOf(res)
   if (res.status >= 300 && res.status < 400) {
+    cancelBody(res)
     throw apiError(`console 会话失效：${res.status} 重定向（${url}）`, {
       status: res.status,
       code: "session_expired",
@@ -75,8 +99,9 @@ export async function readConsoleResponse(res, url = "") {
   }
   let text
   try {
-    text = await res.text()
+    text = await readConsoleBody(res, url)
   } catch (e) {
+    if (e?.code === "body_too_large") throw e
     // body 读取错误（连接重置 / 15s signal 覆盖到 body 中途到期）也要进 apiError 信封，
     // 否则裸 Error 无 status/code/signIn，调用方按形状分流失效。
     if (e?.name === "TimeoutError" || e?.name === "AbortError") {
@@ -91,6 +116,10 @@ export async function readConsoleResponse(res, url = "") {
     body = null
   }
 
+  // 204/205 或空 2xx：视为成功（P2-16），不把空响应误判成业务错误。
+  if (res.ok && (res.status === 204 || res.status === 205 || !text.trim())) {
+    return { result: undefined, setCookies }
+  }
   if (body === null) {
     if (res.ok && HTML_LOGIN.test(text)) {
       throw apiError("console 返回 HTML 登录页（会话失效）", {
@@ -119,6 +148,7 @@ export async function readConsoleResponse(res, url = "") {
       status: 429,
       code: "rate_limited",
       signIn: "kept",
+      retryAfter: res.headers?.get?.("retry-after") ?? undefined,
     })
   }
   if (!res.ok) {
@@ -152,30 +182,93 @@ export async function readConsoleResponse(res, url = "") {
       signIn: "kept",
     })
   }
-  return body?.result
+  return { result: body?.result, setCookies }
 }
 
-export function createConsoleApi({ cookieHeader, csrftoken, deviceId, deviceIdFor, base = CONSOLE_BASE, fetchImpl = fetch, channel = CHANNEL }) {
+/** 有界读取 console 响应体：独立空闲看门狗（fetch 的 15s signal 管不到 body 挂死）+ 2MiB 上限。
+ *  读超时/超限都要 cancel reader，避免上游连接被挂住。 */
+async function readConsoleBody(res, url = "") {
+  const reader = res?.body?.getReader?.()
+  if (!reader) {
+    const text = await res.text()
+    if (text.length > MAX_CONSOLE_BODY_BYTES) {
+      throw apiError(`console 响应体过大（>${MAX_CONSOLE_BODY_BYTES}B）：${url}`, { status: 502, code: "body_too_large", signIn: "kept" })
+    }
+    return text
+  }
+  const chunks = []
+  let total = 0
+  let timer
+  let timedOut = false
+  const timeout = CONSOLE_TIMEOUT_MS > 0 ? new Promise((_r, rej) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      rej(Object.assign(new Error("console body timeout"), { name: "TimeoutError" }))
+    }, CONSOLE_TIMEOUT_MS)
+  }) : null
+  try {
+    for (;;) {
+      const { done, value } = timeout ? await Promise.race([reader.read(), timeout]) : await reader.read()
+      if (done) break
+      total += value?.byteLength ?? 0
+      if (total > MAX_CONSOLE_BODY_BYTES) {
+        try { reader.cancel()?.catch?.(() => {}) } catch {}
+        throw apiError(`console 响应体过大（>${MAX_CONSOLE_BODY_BYTES}B）：${url}`, { status: 502, code: "body_too_large", signIn: "kept" })
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } catch (e) {
+    if (timedOut || e?.name === "TimeoutError" || e?.name === "AbortError") {
+      try { reader.cancel()?.catch?.(() => {}) } catch {}
+      throw Object.assign(new Error("console body timeout"), { name: "TimeoutError" })
+    }
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
+  return Buffer.concat(chunks).toString("utf8")
+}
+
+export function createConsoleApi({ cookieHeader, csrftoken, deviceId, deviceIdFor, base = CONSOLE_BASE, fetchImpl = fetch, channel = CHANNEL, onCookieRotate } = {}) {
+  let currentHeader = cookieHeader ?? ""
+  let currentCsrf = csrftoken ?? ""
   async function request(method, path, { query, body } = {}) {
     let dev = deviceId
     if (deviceIdFor) {
       try { dev = (await deviceIdFor()) || deviceId } catch { /* 用固定值 */ }
     }
-    const headers = consoleHeaders({ cookieHeader, csrftoken, deviceId: dev, channel, base })
+    const headers = consoleHeaders({ cookieHeader: currentHeader, csrftoken: currentCsrf, deviceId: dev, channel, base })
     let url = `${base}${path}`
     if (query && Object.keys(query).length) url += `?${new URLSearchParams(query).toString()}`
     let res
+    const ctl = new AbortController()
+    let timedOut = false
+    let timer
+    const deadline = CONSOLE_TIMEOUT_MS > 0 ? new Promise((_r, rej) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        try { ctl.abort() } catch {}
+        rej(Object.assign(new Error("console request deadline"), { name: "TimeoutError" }))
+      }, CONSOLE_TIMEOUT_MS)
+    }) : null
     try {
-      res = await fetchImpl(url, {
+      const p = fetchImpl(url, {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: "manual",
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: ctl.signal,
       })
+      res = deadline ? await Promise.race([p, deadline]) : await p
     } catch (e) {
+      clearTimeout(timer)
+      if (timedOut || e?.name === "TimeoutError" || e?.name === "AbortError") {
+        throw apiError(`console 请求超时（${CONSOLE_TIMEOUT_MS}ms）：${path}`, {
+          status: 504, code: "upstream_timeout", signIn: "kept", network: true,
+        })
+      }
       if (e?.name === "TimeoutError" || e?.name === "AbortError") {
-        throw apiError(`console 请求超时（${TIMEOUT_MS}ms）：${path}`, {
+        throw apiError(`console 请求超时（${CONSOLE_TIMEOUT_MS}ms）：${path}`, {
           status: 504, code: "upstream_timeout", signIn: "kept", network: true,
         })
       }
@@ -183,7 +276,20 @@ export function createConsoleApi({ cookieHeader, csrftoken, deviceId, deviceIdFo
         status: 0, code: "upstream_unavailable", signIn: "kept", network: true,
       })
     }
-    return readConsoleResponse(res, url)
+    clearTimeout(timer)
+    if (timedOut) { cancelBody(res); throw apiError(`console 请求超时（${CONSOLE_TIMEOUT_MS}ms）：${path}`, { status: 504, code: "upstream_timeout", signIn: "kept", network: true }) }
+    const { result, setCookies } = await readConsoleResponseWithMeta(res, url)
+    // P0-7：任何 2xx 成功信封的 Set-Cookie 都要合并；只有成功才吸收，401/302 不走到这里。
+    if (setCookies.length) {
+      const nextHeader = mergeSetCookies(currentHeader, setCookies)
+      if (nextHeader !== currentHeader) {
+        const before = currentHeader
+        currentHeader = nextHeader
+        currentCsrf = extractCsrfToken(parseCookieHeader(nextHeader), new URL(base).hostname) || currentCsrf
+        try { onCookieRotate?.({ cookieHeader: before, nextHeader, csrftoken: currentCsrf }) } catch {}
+      }
+    }
+    return result
   }
 
   return {
@@ -219,18 +325,24 @@ export function mergeSetCookies(cookieHeader, setCookies) {
     const name = first.slice(0, eq).trim()
     const value = first.slice(eq + 1).trim()
     if (!name) continue
-    // 删除语义：Max-Age<=0 或 Expires 已过期 → 移除该 cookie，别把有效会话覆盖成空。
-    let deleting = false
+    // 删除语义：Max-Age 优先于 Expires（RFC 6265）；Max-Age<=0 或仅 Expires 已过期 → 移除该 cookie。
+    let maxAge = null
+    let expiresAt = null
     for (const attr of parts.slice(1)) {
-      const a = attr.trim().toLowerCase()
-      if (a.startsWith("max-age=")) {
-        const n = Number(a.slice(8))
-        if (Number.isFinite(n) && n <= 0) deleting = true
-      } else if (a.startsWith("expires=")) {
-        const t = Date.parse(attr.trim().slice(8))
-        if (Number.isFinite(t) && t <= Date.now()) deleting = true
+      const rawAttr = attr.trim()
+      const eqAttr = rawAttr.indexOf("=")
+      if (eqAttr <= 0) continue
+      const a = rawAttr.slice(0, eqAttr).trim().toLowerCase()
+      const val = rawAttr.slice(eqAttr + 1).trim()
+      if (a === "max-age") {
+        const n = Number(val.replace(/^"|"$/g, ""))
+        if (Number.isFinite(n)) maxAge = n
+      } else if (a === "expires") {
+        const t = Date.parse(val.replace(/^"|"$/g, ""))
+        if (Number.isFinite(t)) expiresAt = t
       }
     }
+    const deleting = maxAge !== null ? maxAge <= 0 : (expiresAt !== null && expiresAt <= Date.now())
     if (deleting) {
       for (const i of index.get(name) ?? []) pairs[i] = null
       index.delete(name)
@@ -253,19 +365,32 @@ export function mergeSetCookies(cookieHeader, setCookies) {
 /** 登录校验专用：GET /api/dumate/user/info；302 时合并 Set-Cookie 重试一次。 */
 export async function fetchUserInfo({ cookieHeader, csrftoken, deviceId, base = CONSOLE_BASE, fetchImpl = fetch, channel = CHANNEL }) {
   let header = cookieHeader
+  let csrf = csrftoken ?? ""
   let lastError = null
   for (let attempt = 0; attempt < 2; attempt++) {
     let res
+    const ctl = new AbortController()
+    let timedOut = false
+    let timer
+    const deadline = CONSOLE_TIMEOUT_MS > 0 ? new Promise((_r, rej) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        try { ctl.abort() } catch {}
+        rej(Object.assign(new Error("user/info deadline"), { name: "TimeoutError" }))
+      }, CONSOLE_TIMEOUT_MS)
+    }) : null
     try {
-      res = await fetchImpl(`${base}/api/dumate/user/info`, {
+      const p = fetchImpl(`${base}/api/dumate/user/info`, {
         method: "GET",
-        headers: consoleHeaders({ cookieHeader: header, csrftoken, deviceId, channel, base }),
+        headers: consoleHeaders({ cookieHeader: header, csrftoken: csrf, deviceId, channel, base }),
         redirect: "manual",
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: ctl.signal,
       })
+      res = deadline ? await Promise.race([p, deadline]) : await p
     } catch (e) {
+      clearTimeout(timer)
       if (e?.name === "TimeoutError" || e?.name === "AbortError") {
-        throw apiError(`user/info 请求超时（${TIMEOUT_MS}ms）`, {
+        throw apiError(`user/info 请求超时（${CONSOLE_TIMEOUT_MS}ms）`, {
           status: 504, code: "upstream_timeout", signIn: "kept", network: true,
         })
       }
@@ -273,26 +398,38 @@ export async function fetchUserInfo({ cookieHeader, csrftoken, deviceId, base = 
         status: 0, code: "upstream_unavailable", signIn: "kept", network: true,
       })
     }
+    clearTimeout(timer)
+    if (timedOut) {
+      cancelBody(res)
+      throw apiError(`user/info 请求超时（${CONSOLE_TIMEOUT_MS}ms）`, {
+        status: 504, code: "upstream_timeout", signIn: "kept", network: true,
+      })
+    }
     if (res.status >= 300 && res.status < 400) {
-      const setCookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : []
+      const setCookies = setCookiesOf(res)
       if (attempt === 0 && setCookies.length) {
         header = mergeSetCookies(header, setCookies)
+        // P0-8：302 那一跳轮换 csrf 时，第二次请求必须带新 csrf，不能等函数返回才更新。
+        csrf = extractCsrfToken(parseCookieHeader(header), new URL(base).hostname) || csrf
         continue
       }
+      cancelBody(res)
       throw apiError("user/info 重定向到登录页（会话失效）", {
         status: res.status, code: "session_expired", signIn: "expired",
       })
     }
     try {
-      const result = await readConsoleResponse(res, `${base}/api/dumate/user/info`)
+      const { result, setCookies } = await readConsoleResponseWithMeta(res, `${base}/api/dumate/user/info`)
+      // P0-7：200 成功响应也吸收轮换的 Set-Cookie（与 302 同口径）。
+      if (setCookies.length) header = mergeSetCookies(header, setCookies)
       const uid = String(result?.bceAccountId ?? "")
       // 302 合并 Set-Cookie 后 bce-user-info 可能已轮换：必须从合并后的头重取，
       // 否则把旧 csrf（或 uid 兜底）写进凭据，后续签到/任务/抽奖 POST 全按错 csrf 被拒。
-      const rotated = extractCsrfToken(parseCookieHeader(header), new URL(base).hostname)
+      const rotated = extractCsrfToken(parseCookieHeader(header), new URL(base).hostname) || csrf
       return {
         result: result ?? {},
         cookieHeader: header,
-        csrftoken: rotated || csrftoken || uid,
+        csrftoken: rotated || uid,
       }
     } catch (e) {
       lastError = e

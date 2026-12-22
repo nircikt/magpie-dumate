@@ -9,8 +9,20 @@ import { cookieFingerprint } from "./cookie.mjs"
 
 const TOKEN_PATH = "/api/dumate/app/token/get"
 
-export function createTokenManager({ fetchImpl = fetch, deviceId, deviceIdFor, channel = CHANNEL } = {}) {
+export function createTokenManager({ fetchImpl = fetch, deviceId, deviceIdFor, channel = CHANNEL, onCookieRotate } = {}) {
   const cache = new Map()
+  const MAX_CACHE = 64
+
+  function pruneCache(now = Date.now()) {
+    for (const [k, v] of cache) {
+      if (v?.expiresAt && v.expiresAt <= now) cache.delete(k)
+    }
+    while (cache.size > MAX_CACHE) {
+      const oldest = cache.keys().next().value
+      if (oldest === undefined) break
+      cache.delete(oldest)
+    }
+  }
 
   async function fetchToken(creds, base) {
     const api = createConsoleApi({
@@ -20,6 +32,7 @@ export function createTokenManager({ fetchImpl = fetch, deviceId, deviceIdFor, c
       base,
       fetchImpl,
       channel,
+      onCookieRotate: (rot) => onCookieRotate?.(creds, rot),
     })
     const result = await api.get(TOKEN_PATH)
     const token = String(result?.token ?? "")
@@ -36,6 +49,7 @@ export function createTokenManager({ fetchImpl = fetch, deviceId, deviceIdFor, c
   }
 
   async function getBearer(creds) {
+    pruneCache()
     const header = String(creds?.cookieHeader ?? "")
     if (!header) {
       throw Object.assign(new Error("DuMate 未登录（无 Cookie 凭据）"), {

@@ -15,6 +15,10 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 
 // BODY_IDLE_MS 是模块加载期常量，必须先设环境再动态 import。
 process.env.MAGPIE_DUMATE_BODY_IDLE_MS = "200"
+// 单元测试不等待真实 10s 账号级节流（否则同账号多用例会串行等满间隔，整套 >3 分钟）。
+process.env.MAGPIE_DUMATE_MIN_INTERVAL_MS = "0"
+// 429 退避下限默认 30s；这些用例连续打多个 429 信封，测试里关闭真实等待，只验证语义。
+process.env.MAGPIE_DUMATE_BACKOFF_BASE_MS = "0"
 // 闸门状态文件隔离到临时目录，避免与真实会话互相影响。
 const GATE_DIR = mkdtempSync(join(tmpdir(), "dumate-r15-gates-"))
 process.env.MAGPIE_DUMATE_GATE_DIR = GATE_DIR
@@ -145,12 +149,15 @@ test("R15-4 一个合法池 + 一个负数池 → 不求和（宁可未知不虚
 const envelope = (payload, headers = {}) =>
   new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json", ...headers } })
 
+let callSeq = 0
 const callOnce = async (makeResponse, extra = {}) => {
+  // 每个用例独立账号：避免前一个 429 的 Retry-After=17 通过共享闸门拖慢后一个用例。
+  const accountId = `acct-r15-${++callSeq}`
   const fetchFn = createChatFetch({
     tokenManager: { getBearer: async () => "bearer", invalidate() {} },
     deviceId: "dev-r15",
-    accountId: "acct-r15",
-    getCreds: async () => ({ cookieHeader: "c", bceAccountId: "acct-r15" }),
+    accountId,
+    getCreds: async () => ({ cookieHeader: "c", bceAccountId: accountId }),
     // 401 会触发 token 刷新重试：每次必须给全新的 Response（body 只能读一次）。
     fetchImpl: async () => (typeof makeResponse === "function" ? makeResponse() : makeResponse),
     ...extra,
