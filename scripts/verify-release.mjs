@@ -2,8 +2,8 @@
 // scripts/verify-release.mjs — 发布七项门：一条命令证明发布是真实的。
 //
 //   node scripts/verify-release.mjs [--offline] <repoDir> <tag> [magpieSpec子串]
-//   例: node scripts/verify-release.mjs . v0.3.30 github:nircikt/magpie-dumate#<sha>
-//       node scripts/verify-release.mjs --offline . v0.3.30
+//   例: node scripts/verify-release.mjs . v0.3.31 github:nircikt/magpie-dumate#<sha>
+//       node scripts/verify-release.mjs --offline . v0.3.31
 //
 // 七项门：
 //   1. 工作树干净（git status --porcelain 为空）
@@ -28,8 +28,8 @@ const positional = rawArgs.filter((a) => a !== "--offline")
 const [repoDir, tag, specNeedle] = positional
 if (!repoDir || !tag) {
   console.error("用法: node scripts/verify-release.mjs [--offline] <repoDir> <tag> [magpieSpec子串]")
-  console.error("示例: node scripts/verify-release.mjs . v0.3.30 github:nircikt/magpie-dumate#<sha>")
-  console.error("      node scripts/verify-release.mjs --offline . v0.3.30")
+  console.error("示例: node scripts/verify-release.mjs . v0.3.31 github:nircikt/magpie-dumate#<sha>")
+  console.error("      node scripts/verify-release.mjs --offline . v0.3.31")
   process.exit(2)
 }
 
@@ -84,13 +84,15 @@ if (remote && !slug) bad("无法从 remote.origin.url 解析 GitHub slug：" + r
 if (slug) {
   let rel = null
   try {
-    rel = JSON.parse(sh("gh", ["release", "view", tag, "--repo", slug, "--json", "tagName,isDraft,isPublished,url"]))
+    // gh CLI 2.105 起 `release view --json` 不接受 isPublished（仅 release list 有）；
+    // 用 isDraft=false + publishedAt 非空判定正式发布，兼容新旧 gh。
+    rel = JSON.parse(sh("gh", ["release", "view", tag, "--repo", slug, "--json", "tagName,isDraft,publishedAt,url"]))
   } catch (e) {
     bad(`GitHub Release ${tag} 查询失败（gh release view）：` + firstLine(e))
   }
   if (rel) {
     check(rel.isDraft === false, `Release 已发布且非 draft：${rel.url ?? tag}`)
-    if (rel.isPublished === false) bad("Release isPublished=false（仍未正式发布）")
+    if (!rel.publishedAt) bad("Release publishedAt 为空（仍未正式发布）")
   }
   try {
     const ref = JSON.parse(sh("gh", ["api", `repos/${slug}/git/ref/tags/${tag}`]))
