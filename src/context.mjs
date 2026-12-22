@@ -1,6 +1,10 @@
 // src/context.mjs —— DuMate 共享常量
 // 所有厂商字面量集中于此。无真实凭证。
 
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
+
 /** 供应商 id：agent 里用 `dumate/<model>` 选模型 */
 export const PROVIDER = "dumate"
 
@@ -28,6 +32,12 @@ export const CLIENT_VERSION_URLS = [
   "https://dumate.baidu.com/client-version",
   "https://dumate-svc.baidu.com/client-version",
 ]
+
+/** /client-version 协商结果缓存：默认 30 分钟；`MAGPIE_DUMATE_CLIENT_VERSION_TTL_MS=0` 关闭缓存。 */
+export const CLIENT_VERSION_CACHE_DEFAULT_TTL_MS = 30 * 60_000
+/** 进程内协商结果与 in-flight 去重（跨模块共享，测试可 clearClientVersionCache 清理）。 */
+export const CLIENT_VERSION_CACHE_GLOBAL = "__MAGPIE_CLIENT_VERSION_CACHE__"
+const CLIENT_VERSION_INFLIGHT_GLOBAL = "__MAGPIE_CLIENT_VERSION_INFLIGHT__"
 
 const APP_BUILD_SUFFIX = "585"
 
@@ -68,11 +78,97 @@ export function clientVersion() {
   return min && compareVersions(local, min) < 0 ? min : local
 }
 
-/** 读取官方 /client-version 的 min 并存 globalThis，返回生效版本 max(本地基线, min)。
- *  网络/状态/解包失败一律 best-effort 保留本地基线，不抛错阻断请求。 */
-export async function negotiateClientVersion(fetchImpl = fetch) {
+function clientVersionCacheTtl() {
+  const raw = process.env.MAGPIE_DUMATE_CLIENT_VERSION_TTL_MS
+  if (raw === undefined || String(raw).trim() === "") return CLIENT_VERSION_CACHE_DEFAULT_TTL_MS
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : CLIENT_VERSION_CACHE_DEFAULT_TTL_MS
+}
+
+function clientVersionCacheFile() {
+  const custom = String(process.env.MAGPIE_DUMATE_CLIENT_VERSION_CACHE_FILE ?? "").trim()
+  if (custom) return custom
+  return join(homedir(), ".cache", "magpie", "dumate-client-version.json")
+}
+
+function readClientVersionDiskCache(key) {
+  try {
+    const j = JSON.parse(readFileSync(clientVersionCacheFile(), "utf8"))
+    if (!j || typeof j !== "object") return null
+    if (j.key !== key || !validVersion(j.min)) return null
+    if (!Number.isFinite(j.expiresAt) || j.expiresAt <= Date.now()) return null
+    return { min: j.min, expiresAt: j.expiresAt, stale: false }
+  } catch {
+    return null
+  }
+}
+
+/** 网络失败时的陈旧缓存兜底：只读同一 key 的最近一次有效 min（即使已过 TTL）。 */
+function readClientVersionStaleCache(key) {
+  try {
+    const j = JSON.parse(readFileSync(clientVersionCacheFile(), "utf8"))
+    if (!j || typeof j !== "object") return null
+    if (j.key !== key || !validVersion(j.min)) return null
+    return { min: j.min, expiresAt: Number(j.expiresAt) || 0, stale: true }
+  } catch {
+    return null
+  }
+}
+
+function writeClientVersionDiskCache(key, min, ttl) {
+  if (!(ttl > 0)) return
+  const now = Date.now()
+  const file = clientVersionCacheFile()
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(tmp, JSON.stringify({ key, min, fetchedAt: now, expiresAt: now + ttl }) + "\n", { encoding: "utf8", mode: 0o600 })
+    renameSync(tmp, file)
+  } catch {
+    try { unlinkSync(tmp) } catch {}
+  }
+}
+
+/** 清空模型版本协商的内存/在途缓存（测试与排障用；磁盘缓存由 TTL 自然过期）。 */
+export function clearClientVersionCache() {
+  try { delete globalThis[CLIENT_VERSION_CACHE_GLOBAL] } catch {}
+  try { delete globalThis[CLIENT_VERSION_INFLIGHT_GLOBAL] } catch {}
+}
+
+/** 读取官方 /client-version 的 min，短 TTL 缓存（内存 + 磁盘 + in-flight 去重）后存 globalThis。
+ *  同一 URL 集合在 TTL 内不再发起网络请求；并发调用共享同一在途 Promise；
+ *  网络/状态/解包失败一律 best-effort：先回退陈旧缓存的 min，否则保留本地基线，不抛错阻断请求。
+ *  options.force=true 跳过新鲜缓存重新协商；options.ttlMs 可覆盖本次 TTL（测试/排障）。 */
+export async function negotiateClientVersion(fetchImpl = fetch, options = {}) {
   const envUrl = String(process.env.MAGPIE_DUMATE_CLIENT_VERSION_URL ?? "").trim()
   const urls = envUrl ? [envUrl] : CLIENT_VERSION_URLS
+  const key = urls.join("|")
+  const ttl = Number.isFinite(options?.ttlMs) && options.ttlMs >= 0 ? Math.floor(options.ttlMs) : clientVersionCacheTtl()
+  const force = options?.force === true
+
+  const applyMin = (min) => {
+    globalThis[CLIENT_VERSION_MIN_GLOBAL] = min
+    return clientVersion()
+  }
+
+  if (ttl > 0 && !force) {
+    const mem = globalThis[CLIENT_VERSION_CACHE_GLOBAL]
+    if (mem && mem.key === key && validVersion(mem.min) && Number.isFinite(mem.expiresAt) && mem.expiresAt > Date.now()) {
+      return applyMin(mem.min)
+    }
+    const disk = readClientVersionDiskCache(key)
+    if (disk) {
+      globalThis[CLIENT_VERSION_CACHE_GLOBAL] = { key, min: disk.min, expiresAt: disk.expiresAt }
+      return applyMin(disk.min)
+    }
+  }
+
+  if (ttl > 0) {
+    const inflight = (globalThis[CLIENT_VERSION_INFLIGHT_GLOBAL] ??= new Map())
+    const existing = inflight.get(key)
+    if (existing) return existing
+  }
+
   const pickMin = (j) => {
     const root = j && typeof j === "object" ? j : {}
     const scopes = [root, root.data, root.result].filter((x) => x && typeof x === "object")
@@ -83,52 +179,74 @@ export async function negotiateClientVersion(fetchImpl = fetch) {
     }
     return null
   }
-  for (const url of urls) {
-    let res
-    try {
-      res = await fetchImpl(url, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(5_000),
-      })
-      if (!res || res.status < 200 || res.status >= 300) {
-        try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
-        continue
-      }
-      // 有界读取（64KB）+ finally cancel，避免异常大响应吃内存或泄漏连接。
-      const reader = res.body?.getReader?.()
-      let text
+  const run = (async () => {
+    for (const url of urls) {
+      let res
       try {
-        if (reader) {
-          const chunks = []
-          let total = 0
-          for (;;) {
-            const { done, value } = await reader.read()
-            if (done) break
-            total += value?.byteLength ?? 0
-            if (total > 64 * 1024) throw new Error("client-version body too large")
-            chunks.push(Buffer.from(value))
-          }
-          text = Buffer.concat(chunks).toString("utf8")
-        } else {
-          text = await res.text()
+        res = await fetchImpl(url, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          redirect: "manual",
+          signal: AbortSignal.timeout(5_000),
+        })
+        if (!res || res.status < 200 || res.status >= 300) {
+          try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+          continue
         }
-      } finally {
-        try { reader?.cancel?.()?.catch?.(() => {}) } catch {}
+        // 有界读取（64KB）+ finally cancel，避免异常大响应吃内存或泄漏连接。
+        const reader = res.body?.getReader?.()
+        let text
+        try {
+          if (reader) {
+            const chunks = []
+            let total = 0
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              total += value?.byteLength ?? 0
+              if (total > 64 * 1024) throw new Error("client-version body too large")
+              chunks.push(Buffer.from(value))
+            }
+            text = Buffer.concat(chunks).toString("utf8")
+          } else {
+            text = await res.text()
+          }
+        } finally {
+          try { reader?.cancel?.()?.catch?.(() => {}) } catch {}
+          try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+        }
+        const min = pickMin(JSON.parse(text))
+        // 只认 min，绝不把 latest 当成必需版本（不强冒 latest）。
+        if (min) {
+          if (ttl > 0) {
+            const expiresAt = Date.now() + ttl
+            globalThis[CLIENT_VERSION_CACHE_GLOBAL] = { key, min, expiresAt }
+            writeClientVersionDiskCache(key, min, ttl)
+          }
+          return applyMin(min)
+        }
+      } catch {
         try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
       }
-      const min = pickMin(JSON.parse(text))
-      // 只认 min，绝不把 latest 当成必需版本（不强冒 latest）。
-      if (min) {
-        globalThis[CLIENT_VERSION_MIN_GLOBAL] = min
-        return clientVersion()
-      }
-    } catch {
-      try { res?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+    }
+    // 全部候选都失败：TTL 内可用陈旧缓存兜底（仍是同一 URL 集合上次协商出的 min）。
+    if (ttl > 0 && !force) {
+      const stale = readClientVersionStaleCache(key)
+      if (stale) return applyMin(stale.min)
+    }
+    return clientVersion()
+  })()
+
+  if (ttl > 0) {
+    const inflight = globalThis[CLIENT_VERSION_INFLIGHT_GLOBAL]
+    inflight.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (inflight.get(key) === run) inflight.delete(key)
     }
   }
-  return clientVersion()
+  return run
 }
 
 /** 完整构建版本基线（网关 UA；动态版本请用 appVersion()） */

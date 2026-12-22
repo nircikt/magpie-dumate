@@ -118,6 +118,7 @@ export function createCheckin(deps) {
             creds,
             tokenManager: deps.tokenManager,
             deviceId,
+            getFreeTaskModel: deps.getFreeTaskModel,
           })
           if (r && isRateLimited(r)) return rateLimitOutcome(r, "任务限流")
           if (r.completed > 0) {

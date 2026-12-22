@@ -251,6 +251,44 @@ test("P1-8 data:[DONE] 无空格同样立刻收口", async () => {
   assert.ok(Date.now() - t0 < 1_000)
 })
 
+// ── 真机回归发现：任务硬编码模型被上游收回权限时，按 live 目录选可访问模型 ──
+test("R17 任务提问使用 getFreeTaskModel 返回的 live 可访问模型", async () => {
+  const id = uid("tasks-model")
+  let sentModel = ""
+  const api = { base: "https://console.test", get: async () => queryTasks([901]), post: async () => ({}) }
+  const fetchImpl = async (url, init) => {
+    if (url.includes("growth-plan/tasks")) {
+      return new Response(JSON.stringify({ code: 0, result: queryTasks([901]) }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (url.includes("growth-plan/task/complete")) {
+      return new Response(JSON.stringify({ code: 0, result: {} }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    sentModel = JSON.parse(init.body).model
+    return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  const r = await runDailyTasks({
+    api,
+    creds: { uid: id, cookieHeader: "c=1", csrftoken: "t" },
+    fetchImpl,
+    tokenManager: { getBearer: async () => "tok" },
+    deviceId: "dev",
+    getFreeTaskModel: () => "qwen38-flash",
+  })
+  assert.equal(sentModel, "qwen38-flash", `任务提问模型未按 live 目录选择：${sentModel}`)
+  assert.equal(r.queried, 1)
+  assert.equal(r.completed, 1)
+})
+
+test("R17 任务提问 403 错误体带 model_access_denied 码，便于定位模型权限", async () => {
+  const res = new Response(JSON.stringify({ error: { code: "model_access_denied", message: "无权访问" } }), {
+    status: 403, headers: { "content-type": "application/json" },
+  })
+  await assert.rejects(
+    _internal.sendTaskQuery({ fetchImpl: async () => res, bearer: "tok", query: "q", deviceId: "dev", deadlineMs: Date.now() + 10_000, model: "m" }),
+    /HTTP 403 code=model_access_denied/,
+  )
+})
+
 // ── P1-9 / P1-10 / P2-15：checkin ──────────────────────────────────────
 function makeCheckin({ api, tasksResult, drawResult, option = () => true }) {
   let taskCalls = 0

@@ -36,7 +36,9 @@ export const TASK_LIMITS = Object.freeze({
   maxQueries: 10,
   completeTimeoutMs: 8_000,
   listTimeoutMs: 8_000,
-  chatTimeoutMs: 12_000,
+  // 2026-12-23 真机：部分模型对长 query 先写 reasoning_content，12s 会误杀；
+  // 20s 仍受 60s 总 deadline 约束，最多多等一次，不会拖垮整条签到流水线。
+  chatTimeoutMs: 20_000,
   deadlineMs: 60_000,
 })
 
@@ -274,8 +276,17 @@ async function sendTaskQuery({ fetchImpl, bearer, query, deviceId, deadlineMs, m
       signal: ctl.signal,
     })
     if (!res.ok) {
+      let detail = ""
+      try {
+        const text = await res.text()
+        if (text) {
+          let code = ""
+          try { code = JSON.parse(text)?.error?.code ?? "" } catch {}
+          detail = code ? ` code=${code}` : ` ${text.slice(0, 120).replace(/\s+/g, " ")}`
+        }
+      } catch {}
       try { await res.body?.cancel?.() } catch {}
-      const e = new Error(`任务提问网关 HTTP ${res.status}`)
+      const e = new Error(`任务提问网关 HTTP ${res.status}${detail}`)
       e.status = res.status
       throw e
     }
@@ -316,6 +327,7 @@ export async function runDailyTasks({
   maxComplete = TASK_LIMITS.maxComplete,
   maxQueries = TASK_LIMITS.maxQueries,
   freeTaskModel = "deepseek-v41-flash",
+  getFreeTaskModel,
   listTimeoutMs = TASK_LIMITS.listTimeoutMs,
   completeTimeoutMs = TASK_LIMITS.completeTimeoutMs,
   chatTimeoutMs = TASK_LIMITS.chatTimeoutMs,
@@ -324,6 +336,7 @@ export async function runDailyTasks({
     completed: 0, rewardPoints: 0, rewardDraws: 0, queried: 0,
     skipped: 0, failed: 0, listFailed: false, notes: [],
   }
+  const taskModel = (typeof getFreeTaskModel === "function" ? getFreeTaskModel(creds) : "") || freeTaskModel || "deepseek-v41-flash"
   const deadline = Date.now() + TASK_LIMITS.deadlineMs
   const budgetLeft = () => deadline - Date.now() > 0
 
@@ -407,7 +420,7 @@ export async function runDailyTasks({
             query: task.query,
             deviceId,
             deadlineMs: Date.now() + wait,
-            model: freeTaskModel,
+            model: taskModel,
             signal: qctl.signal,
           }),
           wait,

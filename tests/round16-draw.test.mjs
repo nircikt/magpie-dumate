@@ -13,6 +13,8 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 // draw.mjs 超时/空闲阈值在模块加载期固化，先设环境再动态 import。
 process.env.MAGPIE_DUMATE_DRAW_TIMEOUT_MS = "120"
 process.env.MAGPIE_DUMATE_DRAW_BODY_IDLE_MS = "80"
+// 版本协商缓存单测显式控制 TTL，避免读写真实用户缓存目录影响用例隔离。
+process.env.MAGPIE_DUMATE_CLIENT_VERSION_TTL_MS = "0"
 
 const REPO = fileURLToPath(new URL("..", import.meta.url))
 const imp = (rel) => import(pathToFileURL(`${REPO}/${rel}`).href)

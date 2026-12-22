@@ -30,6 +30,7 @@ import {
   staticModels,
   DESKTOP_SESSION_TTL_MS,
   BROWSER_SESSION_TTL_MS,
+  negotiateClientVersion,
 } from "./src/context.mjs"
 import { buildCookieHeader, cookieFingerprint, extractCsrfToken, hasRequiredCookies, parseCookieHeader, pickEssentialCookies } from "./src/cookie.mjs"
 import {
@@ -87,6 +88,12 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
   const injectedFetch = (...args) => {
     const f = options?.fetch
     return (typeof f === "function" ? f : fetch)(...args)
+  }
+  // 模型客户端版本协商：宿主注入 fetch 时在插件启动阶段跑一次；结果按短 TTL
+  // 缓存在内存与 ~/.cache/magpie/dumate-client-version.json，后续启动直接命中缓存。
+  // 失败完全 best-effort，不阻断插件加载。
+  if (typeof options?.fetch === "function" && ctx?.magpie && typeof ctx.magpie.option === "function") {
+    try { await negotiateClientVersion(injectedFetch) } catch {}
   }
   const deviceMode = () => {
     let v
@@ -161,7 +168,24 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
       onCookieRotate: (rot) => onCookieRotate(creds, rot),
     })
 
-  const deps = { consoleApiFor, credsOf, deviceId, deviceIdFor, option, tokenManager, fetchImpl: injectedFetch }
+  // 任务提问只用一个「当前账号实际可访问」的免费/低成本模型：
+  // 旧版硬编码 deepseek-v41-flash，上游收回该模型权限后任务板会整批 403
+  // （model_access_denied）。这里用 live 目录做白名单选择，仍不做失败换模型重发。
+  const liveModelsByAccount = new Map()
+  const TASK_MODEL_PREFERENCE = [
+    // 2026-12-23 真机实测：任务提问只需「行为发生」，优先选首包/完成最快的可访问模型。
+    "qwen3.5-35b-a3b", "qwen3.5-397b-a17b", "glm-5", "qwen38-flash",
+    "deepseek-v41-flash", "glm-53-flash", "glm-53", "kimi-k3", "kimi-k31",
+  ]
+  const accountKeyOf = (creds) => String(creds?.uid || creds?.bceAccountId || "")
+  const chooseFreeTaskModel = (creds) => {
+    const key = accountKeyOf(creds)
+    const ids = liveModelsByAccount.get(key) || liveModelsByAccount.get("*") || []
+    for (const pref of TASK_MODEL_PREFERENCE) if (ids.includes(pref)) return pref
+    return ids[0] || ""
+  }
+
+  const deps = { consoleApiFor, credsOf, deviceId, deviceIdFor, option, tokenManager, fetchImpl: injectedFetch, getFreeTaskModel: chooseFreeTaskModel }
   const usageFn = createUsage(deps)
   const checkinFn = createCheckin(deps)
 
@@ -631,6 +655,9 @@ export const DumateAuthPlugin = async (ctx = {}, options) => {
           if (!Object.keys(catalog).length) return fellBack()
           const limitKey = String(creds.uid || creds.bceAccountId || "")
           outputLimits.set(limitKey, new Map(Object.entries(catalog).map(([id, m]) => [id, m.limit?.output])))
+          // 任务板模型选择只认真实 live 目录（按账号隔离，并保留 * 兜底给最早一次的目录）。
+          liveModelsByAccount.set(limitKey, Object.keys(models))
+          liveModelsByAccount.set("*", Object.keys(models))
           return catalog
         } catch (e) {
           if (e?.signIn === "expired") throw e

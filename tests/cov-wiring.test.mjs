@@ -85,6 +85,7 @@ function resetState() {
 resetState()
 const fakeFetch = async (url, init = {}) => {
   const u = new URL(url)
+  if (u.pathname === "/client-version") return new Response(JSON.stringify({ code: 0, result: { min: "1.0.100" } }), { status: 200, headers: { "content-type": "application/json" } })
   calls.push({ url, method: init.method ?? "GET", body: init.body, headers: init.headers })
   const p = u.pathname
   if (p === "/api/dumate/user/info") return state.userInfo(u, init)

@@ -164,7 +164,7 @@ if (tracked.status === 0) check(tracked.stdout.trim() === "", "git 索引不含 
 
 // ---------- 6. node --check：全 src + index + cli + 自检脚本 ----------
 const syntaxFiles = [join(root, "index.mjs"), join(root, "scripts/cli.mjs"), ...srcFiles]
-for (const extra of ["scripts/check.mjs", "scripts/verify-release.mjs"]) {
+for (const extra of ["scripts/check.mjs", "scripts/verify-release.mjs", "scripts/e2e-live.mjs"]) {
   if (existsSync(join(root, extra))) syntaxFiles.push(join(root, extra))
 }
 let syntaxBad = 0
