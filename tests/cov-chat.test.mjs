@@ -82,7 +82,7 @@ test("writeSharedGate：状态路径是目录 → rename EPERM 瞬态重试后�
   assert.equal(r.status, 200) // 写失败退回进程内闸门，不影响请求
 })
 
-test("acquireFileLock/writeSharedGate：deny-write 闸门目录 → 瞬态重试+回退 (320-327,249-256)", { timeout: 10000 }, async () => {
+test("acquireFileLock/writeSharedGate：deny-write 闸门目录 → 瞬态重试+回退 (320-327,249-256)", { timeout: 10000, skip: process.platform !== "win32" }, async () => {
   const acct = uid("aclw")
   execFileSync("icacls", [gateDir, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"], { encoding: "utf8" })
   try {
@@ -91,7 +91,7 @@ test("acquireFileLock/writeSharedGate：deny-write 闸门目录 → 瞬态重试
   } finally { execFileSync("icacls", [gateDir, "/reset", "/T"], { encoding: "utf8" }) }
 })
 
-test("release：deny-read 闸门目录读锁 EPERM → 瞬态重试后放弃 (303-308)", { timeout: 10000 }, async () => {
+test("release：deny-read 闸门目录读锁 EPERM → 瞬态重试后放弃 (303-308)", { timeout: 10000, skip: process.platform !== "win32" }, async () => {
   const acct = uid("aclr")
   execFileSync("icacls", [gateDir, "/deny", "*S-1-1-0:(OI)(CI)(RD)"], { encoding: "utf8" })
   try {
@@ -444,7 +444,7 @@ test("缺陷1：锁路径被目录占据 → acquireFileLock 同步死循环（�
 })
 
 // 缺陷 2：lockIsStale 把「新鲜 mtime + 活 PID 但读内容瞬态失败」误判为 stale，删除活锁，破坏跨进程互斥。
-test("缺陷2：活锁读内容 EPERM 被误判 stale 删除 → 请求立即发出（互斥破坏）", { timeout: 10000 }, async () => {
+test("缺陷2：活锁读内容 EPERM 被误判 stale 删除 → 请求立即发出（互斥破坏）", { timeout: 10000, skip: process.platform !== "win32" }, async () => {
   const acct = uid("misclass")
   const { lock } = _gatePaths(acct)
   writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), token: "other" })) // 新鲜 + 活 PID

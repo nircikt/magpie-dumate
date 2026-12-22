@@ -733,7 +733,7 @@ test("chat.headers：非 dumate / 无 sessionID → 不写", T, async () => {
 })
 
 // ════════════ 组 9：device_mode 选项分支 ════════════
-test("device_mode=true → machine 模式（win32 经 MachineGuid 派生，virtual:false）", T, async () => {
+test("device_mode=true → machine 模式（win32 经 MachineGuid 派生，virtual:false）", { ...T, skip: process.platform !== "win32" }, async () => {
   resetState()
   state.userInfo = () => okJson({ bceAccountId: "uidm", displayName: "手动号" })
   const plugin = await makePlugin({ device_mode: true })

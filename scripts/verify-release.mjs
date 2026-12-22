@@ -2,8 +2,8 @@
 // scripts/verify-release.mjs — 发布七项门：一条命令证明发布是真实的。
 //
 //   node scripts/verify-release.mjs [--offline] <repoDir> <tag> [magpieSpec子串]
-//   例: node scripts/verify-release.mjs . v0.3.32 github:nircikt/magpie-dumate#<sha>
-//       node scripts/verify-release.mjs --offline . v0.3.32
+//   例: node scripts/verify-release.mjs . v0.3.33 github:nircikt/magpie-dumate#<sha>
+//       node scripts/verify-release.mjs --offline . v0.3.33
 //
 // 七项门：
 //   1. 工作树干净（git status --porcelain 为空）
@@ -28,8 +28,8 @@ const positional = rawArgs.filter((a) => a !== "--offline")
 const [repoDir, tag, specNeedle] = positional
 if (!repoDir || !tag) {
   console.error("用法: node scripts/verify-release.mjs [--offline] <repoDir> <tag> [magpieSpec子串]")
-  console.error("示例: node scripts/verify-release.mjs . v0.3.32 github:nircikt/magpie-dumate#<sha>")
-  console.error("      node scripts/verify-release.mjs --offline . v0.3.32")
+  console.error("示例: node scripts/verify-release.mjs . v0.3.33 github:nircikt/magpie-dumate#<sha>")
+  console.error("      node scripts/verify-release.mjs --offline . v0.3.33")
   process.exit(2)
 }
 

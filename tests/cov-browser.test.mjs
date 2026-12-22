@@ -186,7 +186,7 @@ test("A1 isChromiumExe：大小写/正反斜杠/空值", T, () => {
   assert.equal(BL.isChromiumExe(""), false)
 })
 
-test("A2 registryAppPath：REG_EXPAND_SZ 展开 + existsSync 命中即返回", T, () => {
+test("A2 registryAppPath：REG_EXPAND_SZ 展开 + existsSync 命中即返回", { ...T, skip: process.platform !== "win32" }, () => {
   const restore = saveEnv(["COV_PF"])
   process.env.COV_PF = fakebin
   const keys = []
@@ -204,7 +204,7 @@ test("A2 registryAppPath：REG_EXPAND_SZ 展开 + existsSync 命中即返回", T
   } finally { undo(); restore() }
 })
 
-test("A3 registryAppPath：WOW6432Node 回退 / 全失败返回空 / 路径不存在继续找", T, () => {
+test("A3 registryAppPath：WOW6432Node 回退 / 全失败返回空 / 路径不存在继续找", { ...T, skip: process.platform !== "win32" }, () => {
   const keys = []
   let undo = withExecFileSync((cmd, args) => {
     keys.push(args[1])
@@ -231,7 +231,7 @@ test("A3 registryAppPath：WOW6432Node 回退 / 全失败返回空 / 路径不�
   try { assert.equal(BL.registryAppPath("chrome.exe"), "") } finally { undo() }
 })
 
-test("A4 defaultBrowser 走真实 regValue：ProgId 命名值 + HKCR 命令 + 引号路径", T, () => {
+test("A4 defaultBrowser 走真实 regValue：ProgId 命名值 + HKCR 命令 + 引号路径", { ...T, skip: process.platform !== "win32" }, () => {
   const full = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
   const seen = []
   const undo = withExecFileSync((cmd, args) => {
@@ -261,7 +261,7 @@ test("A5 regValue 读失败 → defaultBrowser 返回 null（不抛）", T, () =
   } finally { undo() }
 })
 
-test("A6 http UserChoice 为空 → 回退 https UserChoice", T, () => {
+test("A6 http UserChoice 为空 → 回退 https UserChoice", { ...T, skip: process.platform !== "win32" }, () => {
   const full = "C:\\X\\chrome.exe"
   const undo = withExecFileSync((cmd, args) => {
     const key = args[1]
@@ -276,7 +276,7 @@ test("A6 http UserChoice 为空 → 回退 https UserChoice", T, () => {
   } finally { undo() }
 })
 
-test("A7 HKCR 命令路径不存在 → 重置后试 HKLM\\SOFTWARE\\Classes", T, () => {
+test("A7 HKCR 命令路径不存在 → 重置后试 HKLM\\SOFTWARE\\Classes", { ...T, skip: process.platform !== "win32" }, () => {
   const a = "C:\\A\\chrome.exe"
   const b = "C:\\B\\chrome.exe"
   const tried = []
@@ -297,7 +297,7 @@ test("A7 HKCR 命令路径不存在 → 重置后试 HKLM\\SOFTWARE\\Classes", T
   } finally { undo() }
 })
 
-test("A8 命令全缺：Edge 文件系统兜底 / chrome / quark / firefox 提示 / 未知 ProgId", T, () => {
+test("A8 命令全缺：Edge 文件系统兜底 / chrome / quark / firefox 提示 / 未知 ProgId", { ...T, skip: process.platform !== "win32" }, () => {
   const restore = saveEnv(["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"])
   const noCmd = (cmd, args) => {
     if (args[1].endsWith("UserChoice")) return `    ProgId    REG_SZ    ${progId}\r\n`

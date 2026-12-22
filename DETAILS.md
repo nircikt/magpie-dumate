@@ -2,25 +2,25 @@
 
 把百度「DuMate 搭子」（千帆桌面端个人版）的聊天模型接进 magpie / OpenCode：复用百度账号登录态，走官方网关 `dumate-svc.baidu.com`，积分额度、每日签到、模型目录一并接管。
 
-- **版本**：0.3.32
+- **版本**：0.3.33
 - **包名**：`magpie-dumate`
 - **显示名**：`百度搭子 DuMate`（`package.json` 的 `magpie.name`，与 `src/context.mjs` 的 `PROVIDER_NAME` 一致）
 - **provider id**：`dumate`（agent 里用 `dumate/<model>` 选模型）
 - **许可**：MIT
 - **仓库**：<https://github.com/nircikt/magpie-dumate>
 
-## 0.3.32 全量修复摘要
+## 0.3.33 全量修复摘要
 
-本版针对 2026-12-20 全量审计（P0×8、P1×12、P2×17、P3×8）做整包收口，并补齐 0.3.32 三项定向能力：真机端到端回归、模型版本协商缓存、发布门落地。源码修复、回归测试、文档真值同步与发布门一起落地。
+本版针对 2026-12-20 全量审计（P0×8、P1×12、P2×17、P3×8）做整包收口，并补齐 0.3.32 三项定向能力：真机端到端回归、模型版本协商缓存、发布门落地；0.3.33 修复 Linux CI 上 Windows 专属用例未跳过导致的 12 个误报。源码修复、回归测试、文档真值同步与发布门一起落地。
 
 | 级别 | 修复内容 |
 |---|---|
 | **P0** | ASCII 工具名改为可逆编码（`a.b` 与 `a_b`、`get.weather` 与 `get_weather` 不再碰撞），`tool_choice` 按原始名映射判定存活，不再强制调用被保留的另一个工具；200 JSON 错误信封覆盖 string / array / 任意非空对象 / 顶层 `code`+`message`，按精确码表映射 429 / 401 / 400 / 404 并保留 `Retry-After`；远程图片默认拒绝，只有显式开启 `allow_remote_images`（或 `MAGPIE_DUMATE_ALLOW_REMOTE_IMAGES=1`）后才允许下载，且仅 `https`、DNS 解析后拒绝 loopback / 私网 / link-local / 保留段、`redirect:"manual"` 逐跳校验，并限制每请求数量、并发、单图与总字节预算及超时；CLI 凭据备份以 `0600` 落盘（POSIX），`restore` 仅在唯一备份时可无歧义恢复，多份备份只列候选、写回必须显式 `--uid` 或 `--all`，写前校验备份新鲜度并加跨进程文件锁；新号福利改 `pending/attempts/lastError/final` 状态机，5xx / 网络抖动不再永久锁死；抽奖剩余次数未知（`null`/缺字段）不再当成 0，按有界尝试或 failed 交宿主重试；任意 2xx 响应的 `Set-Cookie` 轮换统一吸收并持久化；302 重试前立即用新 cookie 刷新 csrf。 |
 | **P1** | loader 捕获 `getAuth()` 抛错并回干净的 401 / 503；桌面续期先校验会话 cookie 并轻量实测 `user/info`，不再无条件续期；登录收尾的 `metadata.cookies` 改用轮换后的值；旧 uid 为空时补齐新身份；自持备份写入失败显式告警；设备 ID 首次生成原子创建，跨进程不再各生成一份；任务 / 新号状态读改写加跨进程文件锁；任务超时真正 abort 底层请求；SSE `[DONE]` 跨 chunk 缓冲识别；签到遇 429 立即收口，不再继续任务 / 抽奖；签到失败文案保留任务失败原因；所有早退 / 抛错路径统一取消响应体；console / models / draw / tasks 统一独立 deadline，宿主吞 `AbortSignal` 时也能超时收口。 |
 | **P2** | 429 文案区分「触发限流，请稍后」与「余额不足」；JSON 错误体有界读取且可取消；content-type 与正文形状不符时按正文形状二次判定；SSE 看门狗只认真实负载，`event:` / `id:` / `data: {}` 心跳不再骗过超时；只接受 POST + 字符串 body，其余明确 400；`x-dumate-session-id` 按 UTF-8 安全截断；token 缓存清理过期项，token 端点 429 原样透传；模型目录 limit 缺失时兜底、`toolcall` 按实测 / 白名单判定；静态表可疑 limit 保守化；客户端版本支持协商与 `MAGPIE_DUMATE_CLIENT_VERSION` 覆盖；`was.models` 形状校验；Linux 浏览器候选路径修正；浏览器登录 CDP 端口加固；清理死代码 `selectCookies`；`claimedToday` 严格布尔归一；204 / 空 2xx 视为成功；抽奖 POST 正文有界读取。 |
-| **P3** | `package.json` version 对齐 `0.3.32` 并补 `repository` / `bugs` / `homepage`；本文件与 README 以当前源码为 truth 重写；从 git 索引与工作树删除已提交的 `fakebin/`、`pf86/` 测试夹具并加入 `.gitignore`；新增 Node 22 CI（`.github/workflows/plugin-check.yml`）、静态自检 `scripts/check.mjs`、发布七项门 `scripts/verify-release.mjs`（兼容 gh 2.105 release view 字段）；凭据权限声明与实现对齐（不再笼统宣称 0600）；vendor 原生模块与纯 JS HMAC 兜底说明；补齐 package 元信息。 |
+| **P3** | `package.json` version 对齐 `0.3.33` 并补 `repository` / `bugs` / `homepage`；本文件与 README 以当前源码为 truth 重写；从 git 索引与工作树删除已提交的 `fakebin/`、`pf86/` 测试夹具并加入 `.gitignore`；新增 Node 22 CI（`.github/workflows/plugin-check.yml`）、静态自检 `scripts/check.mjs`、发布七项门 `scripts/verify-release.mjs`（兼容 gh 2.105 release view 字段）；凭据权限声明与实现对齐（不再笼统宣称 0600）；vendor 原生模块与纯 JS HMAC 兜底说明；补齐 package 元信息。 |
 
-**验证**：全量测试 `558 / 558` 通过、`0` 失败（`node --test --test-reporter=tap "tests/**/*.test.mjs"`，约 18s）；`node scripts/check.mjs` 退出码 0。真机 E2E：`node scripts/e2e-live.mjs --live` 全阶段 PASS（模型目录 live、真实 SSE 聊天、积分额度、签到/任务板/抽奖、版本协商）。发布门：`node scripts/verify-release.mjs . v0.3.32 github:nircikt/magpie-dumate#<sha>` 七项全过。
+**验证**：全量测试 `558 / 558` 通过、`0` 失败（`node --test --test-reporter=tap "tests/**/*.test.mjs"`，约 18s；Linux CI 跳过 12 个 Windows 专属用例）；`node scripts/check.mjs` 退出码 0。真机 E2E：`node scripts/e2e-live.mjs --live` 全阶段 PASS（模型目录 live、真实 SSE 聊天、积分额度、签到/任务板/抽奖、版本协商）。发布门：`node scripts/verify-release.mjs . v0.3.33 github:nircikt/magpie-dumate#<sha>` 七项全过。
 
 ### 0.3.32 定向补齐
 
@@ -28,7 +28,7 @@
 |---|---|
 | **真机端到端回归** | 新增 `scripts/e2e-live.mjs`（显式 `--live` 才运行，默认读宿主 `plugin-auth.json`，不打印 Cookie/token）：模型目录 → 真实 SSE 聊天 → 积分额度 → 签到/任务板/抽奖 → `/client-version`。2026-12-23 实测 PASS：8 个 live 模型、聊天返回 `E2E_OK`、额度 3062.22、签到+任务×2+抽奖×2、版本协商 `1.0.100`。真机回归发现并修复两处上游漂移：任务硬编码 `deepseek-v41-flash` 被收回权限导致 403 `model_access_denied`（改为按 live 目录选可访问模型）；推理模型在 64 token 预算下只输出 reasoning 导致空内容（E2E 预算提高到 256，任务超时 12s→20s）。 |
 | **模型版本协商缓存** | `/client-version` 结果增加短 TTL 缓存：内存 + `~/.cache/magpie/dumate-client-version.json` 磁盘缓存（默认 30 分钟）、并发 in-flight 去重、网络失败回退陈旧缓存、不同 URL 集合隔离；`MAGPIE_DUMATE_CLIENT_VERSION_TTL_MS=0` 可关闭，缓存文件可用 `MAGPIE_DUMATE_CLIENT_VERSION_CACHE_FILE` 覆盖。插件启动在宿主注入 fetch 时自动协商一次，后续启动直接命中缓存。 |
-| **发布门落地** | 提交 `v0.3.32`、推送 `main` 与 tag、创建非 draft GitHub Release、`magpie plugin add github:nircikt/magpie-dumate#<full-sha>` 装机，并跑完整七项门（工作树干净 / HEAD↔tag / package 版本 / Release / 远端 tag / magpie 注册与 provider / 装机版本）。 |
+| **发布门落地** | 提交 `v0.3.33`、推送 `main` 与 tag、创建非 draft GitHub Release、`magpie plugin add github:nircikt/magpie-dumate#<full-sha>` 装机，并跑完整七项门（工作树干净 / HEAD↔tag / package 版本 / Release / 远端 tag / magpie 注册与 provider / 装机版本）。 |
 
 ## 功能
 
@@ -148,8 +148,8 @@ DuMate 网关按 **token（输入 + 输出）计积分**，不是按次。实测
 ```bash
 node --test --test-reporter=tap "tests/**/*.test.mjs"   # 全量单元/回归测试
 node scripts/check.mjs                                  # 静态自检 + node --check + node --test
-node scripts/verify-release.mjs --offline . v0.3.32     # 只跑本地仓库门 1–3
-node scripts/verify-release.mjs . v0.3.32 github:nircikt/magpie-dumate#<sha>  # 完整七项门
+node scripts/verify-release.mjs --offline . v0.3.33     # 只跑本地仓库门 1–3
+node scripts/verify-release.mjs . v0.3.33 github:nircikt/magpie-dumate#<sha>  # 完整七项门
 npm pack --dry-run                                      # vendor/device_info.node 必须在清单里
 ```
 

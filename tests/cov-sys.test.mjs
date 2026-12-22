@@ -276,7 +276,7 @@ test("cli restore：宿主已占 dumate 键 → 随机后缀新键，旧账号�
   assert.ok(readdirSync(join(h.cache, "_backups")).some((f) => f.startsWith("plugin-auth.json.bak-dumate-")), "覆盖前必须有备份")
 })
 
-test("cli restore：宿主 auth 只读 → 写入失败退出码 1 且原文件不动（211-213）", T, () => {
+test("cli restore：宿主 auth 只读 → 写入失败退出码 1 且原文件不动（211-213）", { ...T, skip: process.platform !== "win32" }, () => {
   const h = mkHome()
   writeFileSync(h.authFile, "{}")
   chmodSync(h.authFile, 0o444)
@@ -333,7 +333,7 @@ test("cli import：成功导入（对照组，type=oauth + cookie access）", T,
   assert.equal(e.metadata.source, "desktop")
 })
 
-test("cli import：宿主 auth 只读 → 写入失败退出码 1 且原文件不动（259-261）", T, () => {
+test("cli import：宿主 auth 只读 → 写入失败退出码 1 且原文件不动（259-261）", { ...T, skip: process.platform !== "win32" }, () => {
   const h = mkHome()
   const dir = mkDesktop(h, [{ profileId: "p1", bceAccountId: "u-imp", cookies: SESSION_COOKIES }])
   writeFileSync(h.authFile, "{}")
